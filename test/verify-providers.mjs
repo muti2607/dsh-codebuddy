@@ -320,17 +320,21 @@ function boot({ config = {}, models = REMOTE_MODELS } = {}) {
   check('未知路径仍是 404', unknown.status === 404, unknown.status)
 }
 
-// 12) 远端目录撤掉的模型（hy3 / hy3-x）必须用兜底表补回来
+// 12) 远端目录撤掉的模型必须用兜底表补回来——但**已下线的不能补**
 //
-// 实测（2026-11-22）：腾讯把 hy3 从 /v3/config 撤了，但 chat 接口仍返回 200。
-// 早先插件完全照抄远端目录，于是这些模型凭空消失——用户看到就是「hy3 没了」。
+// 实测（2026-11-22）：腾讯把 hy3 从 /v3/config 撤了，但 chat 接口仍返回 200，
+// 所以要补回来。早先插件完全照抄远端目录，于是这些模型凭空消失。
+//
+// 实测（2026-12-01）补充：hy3-x 现在返回 11102 service info not found，
+// 属于**全局下线**，补回来只会让用户点到一个必炸的模型。所以白名单里
+// 只留 hy3（它的 11158 是账号等级限制，付费账号可能能用）。
 {
   // REMOTE_MODELS 里本来就没有 hy3/hy3-x，正好复现「目录已撤」
   const { adapters, call } = boot()
   const models = await adapters.get('codebuddy').listModels('codebuddy')
   const ids = models.map((m) => m.id)
   check('补回了 hy3', ids.includes('hy3'), ids.join(','))
-  check('补回了 hy3-x', ids.includes('hy3-x'))
+  check('不补已下线的 hy3-x', !ids.includes('hy3-x'), ids.join(','))
   check('补回的模型排在远端之后', ids.indexOf('hy3') > ids.indexOf('deepseek-v4.1-flash'), ids.join(','))
   check('远端原有的仍在最前', ids[0] === 'auto', ids[0])
   const named = models.find((m) => m.id === 'hy3')

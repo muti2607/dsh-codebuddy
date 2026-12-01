@@ -207,6 +207,8 @@ for (const need of ["deepseek-v4.1-flash", "glm-5.3", "kimi-k3-1"]) if (!ids.has
 
 // ---- 6. 适配器契约（用假 ctx 跑 apply） ----
 const { apply } = await import(new URL("../index.js", import.meta.url).href)
+// 已下线模型清单从插件导出取，测试里不再抄一份 id（抄的那份一定会过期）
+const { RETIRED_MODELS_STATIC } = await import(new URL("../index.js", import.meta.url).href)
 let registered = null
 const allRegistrations = []
 const fake = {
@@ -246,7 +248,14 @@ else {
   // 默认重试 1 次：瞬时故障自愈，又不放大成刷屏
   if (policy.maxRetries !== 1) fail("默认 maxRetries 应为 1，实际 " + policy.maxRetries)
   const models = await a.listModels()
-  if (models.length !== FALLBACK_MODELS.filter((m) => m.id !== "hy4free").length) fail("listModels 数量不对: " + models.length)
+  // 期望数量从插件导出的退役清单推导，别在这里再抄一份模型 id：
+  // 抄一份的后果是每次下线模型都要改测试，而漏改就会被当成真回归。
+  const retired = RETIRED_MODELS_STATIC
+  const expected = FALLBACK_MODELS.filter((m) => !retired.has(m.id)).length
+  if (models.length !== expected) fail(`listModels 数量不对: ${models.length}（期望 ${expected}）`)
+  for (const id of retired) {
+    if (models.some((m) => m.id === id)) fail(`listModels 里不该出现已下线模型 ${id}`)
+  }
   if (models[0].provider !== "codebuddy") fail("listModels provider 不对")
   const rm = await a.resolveModel("codebuddy", "deepseek-v4.1-flash")
   if (!rm.context || rm.context.contextWindow !== 1_000_000) fail("resolveModel context 不对: " + JSON.stringify(rm.context))

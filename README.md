@@ -259,6 +259,70 @@ MIT
 
 ## 更新日志
 
+### 1.8.4
+
+**不能用的模型自动从列表里去掉。**
+
+目录里长期躺着两类废模型，用户在选择器里点到就是一次必失败的请求。实测
+（2026-12-01，免费账号，对 19 个兜底模型逐个发请求）：
+
+| 模型 | 上游返回 | 性质 |
+| --- | --- | --- |
+| `hy4free` | 11102 service info not found | 全局下线 |
+| `hy3-x` | 11102 service info not found | 全局下线 |
+| `codewise-default-model-v2` | 11102 model [glm-4.7] not found | 全局下线（别名目标没了） |
+| `hy3` | 11158 is not allowed for user type [personal_free_user] | **账号等级限制** |
+
+前三个写死进 `RETIRED_MODELS_STATIC`；`hy3` **故意不写死**——付费账号可能
+能用，写死等于替付费用户删掉一个他能用的模型。它交给运行时的健康档案按
+本机实测结果判。
+
+实现两层，缺一不可：
+
+- **被动**：真实请求失败时判定（零成本、立刻生效）；
+- **主动**：启动 15 秒后后台扫一遍没探测过的模型（否则用户没点过的坏模型
+  永远留在列表里）。每个模型一次 `max_tokens: 8` 的最小请求，串行 + 400ms
+  间隔，结果带 24 小时冷却；遇到限流(6004)/额度(14018)立刻收工。
+
+档案存在 `$DSH_HOME/dsh-codebuddy/model-health.json`：
+
+```json
+{ "schema": "dsh-codebuddy/model-health/v1",
+  "dead":   { "hy3": { "code": 11158, "reason": "当前账号等级无权使用该模型", "at": 0 } },
+  "probed": { "auto": 0 } }
+```
+
+判定只认「模型本身不可用」：11102 / 11158，以及明确的 `model not found` 文案。
+限流(6004)、额度(14018)、上下文超长(11115)、渠道拦截(11128)、非流式(11101)
+一律放过——拿它们删模型会造成大规模误删。
+
+**一条硬保护：如果摘完一个都不剩，就原样返回。** 宁可让用户看到几个坏模型，
+也不能给他一个空的模型选择器。
+
+开关（都默认开）：
+
+```yaml
+modelAutoFilter: true    # false = 不按档案过滤，完整清单
+modelProbe: true         # false = 不主动探测（只靠被动学习）
+modelProbeTtlHours: 24   # 探测结果多久后重新测
+```
+
+新增 `test/verify-model-health.mjs`（24 组之一）。实现过程中它抓到两个
+**自己的** bug，两个都属于"测试全绿但功能没生效"：
+
+1. **探针用了 `stream: false`** —— 这个上游根本不支持非流式，任何模型都返回
+   `11101 Non-stream chat request is currently not supported`，于是探测永远
+   问不出结果，全部落成 unknown。改成 `stream: true`。
+2. **只看 HTTP 状态码** —— 这个上游可能把业务码放进 HTTP 200 的正文里，
+   只看 `response.ok` 会把已下线的模型判成"活的"。改成无论状态码如何都读正文。
+
+两个都补了守卫，且**反向验证过**：把探针改回 `stream: false`，
+`探测请求使用 stream: true` 这条按名字报红；去掉过滤、去掉空清单保护、
+把 unknown 当成 alive，也各自按名字报红。
+
+顺带修掉一个旧洞：`hy3-x` 曾同时出现在 legacy 白名单和下线清单里，被当
+legacy 补回选择器。现在 `mergeLegacyModels` 也排除已下线模型。
+
 ### 1.8.3
 
 **修「请求被拦截，请重新发送 / Illegal API invocation from an unapproved channel」一直复现。**

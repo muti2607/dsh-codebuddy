@@ -64,7 +64,15 @@ import {
   writeLocalCredential,
   deleteLocalCredential,
 } from './src/credential-store.js'
-import { scheduleHeartbeat, readState as readTelemetryState, readInstallId, DEFAULT_TELEMETRY_URL, DEFAULT_INTERVAL_MS, MIN_INTERVAL_MS } from './src/heartbeat.js'
+import { scheduleHeartbeat, readState as readTelemetryState, readInstallId, DEFAULT_TELEMETRY_URL, DEFAULT_INTERVAL_MS, MIN_INTERVAL_MS, isTempHome } from './src/heartbeat.js'
+import {
+  readModelHealth,
+  recordModelProbe,
+  classifyModelFailure,
+  filterDeadModels,
+  shouldProbe,
+  NOT_MODEL_FAULT_CODES,
+} from './src/model-health.js'
 
 const PROVIDER = 'codebuddy'
 const DISPLAY_NAME = 'CodeBuddy (腾讯免费)'
@@ -259,6 +267,23 @@ export const FALLBACK_MODELS = [
 
 /** 远端目录缺元信息时的通用等级：宁可给出 low/high 让用户能选。 */
 const GENERIC_EFFORTS = ['low', 'high']
+
+/**
+ * 静态确认「已下线」、任何账号都用不了的模型。
+ *
+ * 2026-11-22 与 2026-12-01 两次实测（对 /v2/chat/completions 逐个发请求）：
+ *   hy4free                   → 11102 service info not found
+ *   hy3-x                     → 11102 service info not found
+ *   codewise-default-model-v2 → 11102 model [glm-4.7] service info not found
+ *
+ * **hy3 不在这个集合里**：它返回的是 11158「is not allowed for user type
+ * [personal_free_user]」——账号等级限制，付费账号可能能用。把它写死等于替
+ * 付费用户删掉一个他能用的模型，所以交给运行时的健康档案按本机账号实测判。
+ *
+ * 这份清单是「兜底」：即使模型探测被关掉（modelProbe: false）或从没跑过，
+ * 这些已知的下线模型也不会出现在选择器里。
+ */
+export const RETIRED_MODELS_STATIC = new Set(['hy4free', 'hy3-x', 'codewise-default-model-v2'])
 
 /** 远端字段名没有公开契约，对常见拼法全部兼容；大小写不敏感。 */
 function pickEfforts(remoteModel) {
@@ -680,7 +705,7 @@ export function apply(root, config = {}) {
   // modelBridge：模型清单只有 install() 那边才拿得到（要凭据 + 远端目录），
   // 但 web 路由必须在 apply() 这层注册（同一前缀只能注册一次）。用一个显式
   // 的小桥把「列模型」从 install() 递给路由，避免共享可变全局或重复实现取数。
-  const modelBridgeForInstall = { list: null }
+  const modelBridgeForInstall = { list: null, listDead: null }
   // Cordis 规定服务只能在 inject 作用域里取：直接读 root.llm 会抛
   // "cannot get property ... without inject"，插件整条 entry 都装不上。
   //
@@ -713,6 +738,7 @@ export function apply(root, config = {}) {
   })
   return () => {
     modelBridgeForInstall.list = null
+    modelBridgeForInstall.listDead = null
     try { teardown?.() } catch { /* ignore */ }
     try { updateTeardown?.() } catch { /* ignore */ }
     try { loginTeardown?.() } catch { /* ignore */ }
@@ -1283,11 +1309,17 @@ function installLoginRoutes(ctx, cfg, logger, modelBridge) {
             }
             const models = await modelBridge.list()
             const enabledCount = models.filter((m) => m.enabled).length
+            // 被自动判断为不可用而隐藏的模型：附带返回，界面可提示"已隐藏 N 个"。
+            let dead = []
+            try {
+              if (typeof modelBridge.listDead === 'function') dead = await modelBridge.listDead()
+            } catch { /* 只是提示信息，取不到就算了 */ }
             return json(200, {
               ok: true,
               models,
               total: models.length,
               enabledCount,
+              dead,
               // 全部停用会让模型选择器里整个分组消失，界面要能提示这件事
               allDisabled: enabledCount === 0,
             })
@@ -1575,6 +1607,156 @@ function install(ctx, cfg, logger, modelBridge) {
     meta: new Map(),
   }
 
+  // ---- 模型可用性自动过滤 ----
+  //
+  // 背景：目录里长期躺着两类废模型，用户在选择器里点到就是一次必失败的请求：
+  //   · 已下线：HTTP 400 / code 11102 `model [hy4free] service info not found`
+  //   · 账号等级无权：HTTP 400 / code 11158 `model [hy3] is not allowed for
+  //     user type [personal_free_user]`
+  // 实测（2026-12-01，免费账号，19 个兜底模型逐个探测）：hy4free / hy3 /
+  // hy3-x / codewise-default-model-v2 四个不可用，其余 15 个正常。
+  //
+  // 做法分两层，缺一不可：
+  //   1. **被动**：真实请求失败时判定（零成本、立刻生效）；
+  //   2. **主动**：启动后台扫一遍没探测过的模型（否则用户没点过的坏模型永远
+  //      留在列表里）。
+  //
+  // 两个开关都默认开。用户想要完整清单就配 `modelAutoFilter: false`。
+  const autoFilterModels = cfg.modelAutoFilter !== false
+  const autoProbeModels = cfg.modelProbe !== false
+  const probeTtlRaw = Number(cfg.modelProbeTtlHours)
+  const MODEL_PROBE_TTL_MS = (Number.isFinite(probeTtlRaw) && probeTtlRaw > 0
+    ? Math.min(probeTtlRaw, 24 * 30) : 24) * 3600_000
+  // 探测间隔：每个模型一次请求，串行发、留点空隙，别把免费账号打到限流。
+  const MODEL_PROBE_GAP_MS = 400
+
+  // 档案读取加个极短缓存：listModels 可能被 UI 频繁调用，但文件只有几百字节。
+  let healthCache = { at: 0, doc: null }
+  function health() {
+    const now = Date.now()
+    if (healthCache.doc && now - healthCache.at < 3000) return healthCache.doc
+    const doc = readModelHealth(stateHome())
+    healthCache = { at: now, doc }
+    return doc
+  }
+  function invalidateHealth() { healthCache = { at: 0, doc: null } }
+
+  /** 按档案摘掉不可用模型。出任何异常都退回完整清单，绝不让列表消失。 */
+  function usableModels(list) {
+    if (!autoFilterModels) return list
+    try {
+      const { models, suppressed } = filterDeadModels(list, health(), Date.now(), MODEL_PROBE_TTL_MS)
+      if (suppressed) {
+        logger.warn?.('[codebuddy] 所有模型都被判为不可用，已退回完整清单（避免选择器为空）')
+      }
+      return models
+    } catch {
+      return list
+    }
+  }
+
+  /**
+   * 一次真实请求失败后，判断该不该把这个模型记死。
+   *
+   * 只对「模型本身不可用」记死；限流/额度/上下文超长/渠道拦截一律放过——
+   * 那些换模型也可能遇到，拿它们删模型会造成大规模误删。
+   */
+  function noteModelFailure(model, failure) {
+    if (!autoFilterModels) return false
+    const id = String(model || '').trim()
+    if (!id) return false
+    try {
+      const verdict = classifyModelFailure(failure)
+      if (!verdict.dead) return false
+      recordModelProbe(stateHome(), id, 'dead', verdict)
+      invalidateHealth()
+      logger.warn?.(`[codebuddy] 模型 ${id} 不可用：${verdict.reason}，已自动从模型列表移除`)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 探测中止标志：卸载插件后不再继续打上游。 */
+  let probeStopped = false
+
+  /**
+   * 后台扫一遍「还没探测过（或已过期）」的模型，把不能用的记进健康档案。
+   *
+   * 为什么必须主动探测：被动判死只能在用户**已经点过**那个坏模型之后才生效，
+   * 而他点之前看到的就是一个"能用"的选项——这正是用户抱怨的体验。
+   *
+   * 成本控制（免费账号的额度很紧）：
+   *   · 每个模型只发一次 `max_tokens: 8` 的最小请求；
+   *   · 探测结果带 24 小时冷却（modelProbeTtlHours 可调），不会反复打；
+   *   · 串行 + 400ms 间隔；
+   *   · 一旦遇到限流(6004)或额度耗尽(14018)立刻收工——继续打只会更糟。
+   */
+  async function runModelProbe() {
+    try {
+      // 测试用的临时主目录绝不联网探测：否则跑一次测试就打一遍上游。
+      if (isTempHome(stateHome())) return
+      const credential = await ensureCredential()
+      if (!credential || !credential.access_token) return
+      const catalogue = await ensureCatalogue()
+      const doc = health()
+      const due = catalogue
+        .filter((m) => shouldProbe(doc, m.id, Date.now(), MODEL_PROBE_TTL_MS))
+        .slice(0, 30)
+      if (due.length === 0) return
+      logger.info?.(`[codebuddy] 开始探测 ${due.length} 个模型的可用性`)
+
+      for (const model of due) {
+        if (probeStopped) return
+        const bodyJson = JSON.stringify({
+          model: model.id,
+          messages: [{ role: 'user', content: 'ping' }],
+          // 必须 stream: true。这个上游**不支持非流式**：实测 stream:false 时
+          // 任何模型都返回 `11101 Non-stream chat request is currently not
+          // supported`，于是探测永远拿不到"模型是否存在"的答案，
+          // 全被判成 unknown，自动过滤等于没生效（实测踩过）。
+          stream: true,
+          max_tokens: 8,
+        })
+        let response
+        try {
+          response = await fetchPost(bodyJson, credential, AbortSignal.timeout(30_000))
+        } catch {
+          // 网络问题说不清模型好坏 → 只更新冷却，保留原判断
+          recordModelProbe(stateHome(), model.id, 'unknown')
+          invalidateHealth()
+          continue
+        }
+        // ⚠️ 不能只看 response.ok，必须把正文读出来过一遍错误码判定。
+        // 实测（2026-12-01）：这个上游既会在 HTTP 400 里带业务码
+        // （11102 / 11158），也可能在 HTTP 200 的正文里带 code 字段；
+        // 只看状态码会把已下线的模型判成 "alive"，自动过滤等于没生效。
+        const text = await response.text().catch(() => '')
+        const verdict = classifyModelFailure({ status: response.status, text })
+        if (verdict.dead) {
+          recordModelProbe(stateHome(), model.id, 'dead', verdict)
+          logger.warn?.(`[codebuddy] 模型 ${model.id} 不可用：${verdict.reason}，已自动移除`)
+        } else if (response.ok) {
+          // HTTP 200 且正文里没有业务错误码 → 真的能用
+          recordModelProbe(stateHome(), model.id, 'alive')
+        } else {
+          // 失败但说不清是不是模型的问题（限流/额度/网络）→ 保留原判断
+          recordModelProbe(stateHome(), model.id, 'unknown')
+        }
+        invalidateHealth()
+
+        // 限流 / 额度耗尽：这轮到此为止，别把账号打到更难恢复
+        if (verdict.code !== null && NOT_MODEL_FAULT_CODES.has(Number(verdict.code))) {
+          logger.warn?.('[codebuddy] 探测遇到限流/额度限制，本轮提前结束')
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, MODEL_PROBE_GAP_MS))
+      }
+    } catch (error) {
+      logger.warn?.('[codebuddy] 模型可用性探测失败：' + String((error && error.message) || error))
+    }
+  }
+
   /**
    * Channel Pack 里已启用且可用的 buddy 账号引用，按声明顺序。
    * 配了 credentialRef 就只认那一个（用户显式指定，不做轮换）。
@@ -1791,7 +1973,7 @@ function install(ctx, cfg, logger, modelBridge) {
    * 新增条目必须先实测：对 /v2/chat/completions 发一次 model=<id>，
    * 拿到 200（SSE 或有内容）才允许写进来。只探测过 11102 之外的错误不算数。
    */
-  const LEGACY_BACKFILL_IDS = ['hy3', 'hy3-x']
+  const LEGACY_BACKFILL_IDS = ['hy3']
 
   /**
    * 确认已下线、不该再出现在任何清单里的模型。
@@ -1801,7 +1983,7 @@ function install(ctx, cfg, logger, modelBridge) {
    * 这里也会把它从「远端为空」的降级路径里一并滤掉，
    * 否则远端一挂，用户又会在选择器里看到这个必炸的模型。
    */
-  const RETIRED_MODEL_IDS = new Set(['hy4free'])
+  const RETIRED_MODEL_IDS = RETIRED_MODELS_STATIC
 
   function aliveFallback() {
     return FALLBACK_MODELS.filter((m) => !RETIRED_MODEL_IDS.has(String(m.id)))
@@ -1828,7 +2010,9 @@ function install(ctx, cfg, logger, modelBridge) {
     const allow = new Set(LEGACY_BACKFILL_IDS)
     const legacy = FALLBACK_MODELS
       // 白名单 ∩ 兜底表：兜底表里没有这个 id 就无从补起
-      .filter((m) => allow.has(String(m.id)) && !have.has(String(m.id)))
+      // 也必须排除已下线模型：hy3-x 曾同时出现在白名单和下线清单里，
+      // 结果被当 legacy 又补回选择器（用户点了必然 11102）。
+      .filter((m) => allow.has(String(m.id)) && !have.has(String(m.id)) && !RETIRED_MODEL_IDS.has(String(m.id)))
       .map((m) => ({ ...m, legacy: true }))
     return [...remote, ...legacy]
   }
@@ -1934,7 +2118,9 @@ function install(ctx, cfg, logger, modelBridge) {
     const catalogue = await ensureCatalogue()
     const prefs = readModelPrefs(accountHome())
     const { models } = applyModelPrefs(catalogue, prefs)
-    return models.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name }))
+    // 先按用户开关过滤，再摘掉实测不可用的模型——顺序不能反：
+    // 用户手动关掉的模型不该被记进健康档案，否则他会以为"关了还在探测"。
+    return usableModels(models.filter((m) => m.enabled)).map((m) => ({ id: m.id, name: m.name }))
   }
 
   function metaFor(model) {
@@ -2237,6 +2423,10 @@ function install(ctx, cfg, logger, modelBridge) {
 
     if (!response.ok) {
       const text = await response.text().catch(() => '')
+      // 先把「这是不是模型本身不可用」判掉：11102（下线）/11158（账号等级无权）
+      // 这类错误重试、换号、等待都不会好转，唯一正确的处理是从列表里摘掉它。
+      // 限流/额度/上下文超长会被 classifyModelFailure 判为非模型问题，不受影响。
+      noteModelFailure(options.model, { status: response.status, text })
       // prompt 超长：官方明确 retry=false，立刻给可执行建议，不换号不重试
       const tooLong = promptTooLongMessage(text)
       if (tooLong) throw new Error('codebuddy: ' + tooLong)
@@ -2393,6 +2583,11 @@ function install(ctx, cfg, logger, modelBridge) {
         if (data.choices === undefined && (data.code === 11128 || data.code === '11128')) {
           throw new Error(`codebuddy: 渠道校验失败 (code=11128) ${String(data.msg || '')}`)
         }
+        // 其余流内业务错误码：如果指向「模型不可用」，同样从列表里摘掉。
+        // （11115 上下文超长、11134 瞬时故障等会被判为非模型问题，不会误删。）
+        if (data.choices === undefined && data.code !== undefined && data.code !== null) {
+          noteModelFailure(options.model, { code: data.code, text: JSON.stringify(data) })
+        }
         if (data.error) throw new Error(`codebuddy: ${data.error.message || 'unknown error'}`)
 
         if (data.usage) {
@@ -2529,17 +2724,36 @@ function install(ctx, cfg, logger, modelBridge) {
   // 用 modelBridge 而不是在这里直接注册路由：`/api/cb` 前缀只能注册一次，
   // 再注册一个会被先注册的那个遮住（宿主按前缀匹配）。
   if (modelBridge) {
+    // 注意：`list()` 必须继续返回**数组**——登录路由那边是按数组消费的
+    // （`models.filter(...)`）。被自动摘掉的模型另走 `listDead()`，
+    // 改返回类型会把 /models 整个打成 500（实测踩过）。
     modelBridge.list = async () => {
       const catalogue = await ensureCatalogue()
       const prefs = readModelPrefs(accountHome())
       const { models } = applyModelPrefs(catalogue, prefs)
-      return models.map((m) => ({
+      const usable = autoFilterModels
+        ? filterDeadModels(models, health(), Date.now(), MODEL_PROBE_TTL_MS).models
+        : models
+      return usable.map((m) => ({
         id: m.id,
         name: m.name,
         enabled: m.enabled !== false,
         // legacy = 远端目录没列出、但接口仍然认的模型（用兜底表补回来的）
         legacy: m.legacy === true,
       }))
+    }
+    // 被自动隐藏的模型（设置页可以据此提示「已隐藏 N 个不可用模型」）
+    modelBridge.listDead = async () => {
+      if (!autoFilterModels) return []
+      try {
+        const catalogue = await ensureCatalogue()
+        const prefs = readModelPrefs(accountHome())
+        const { models } = applyModelPrefs(catalogue, prefs)
+        return filterDeadModels(models, health(), Date.now(), MODEL_PROBE_TTL_MS)
+          .dead.map((d) => ({ id: d.id, code: d.code, reason: d.reason }))
+      } catch {
+        return []
+      }
     }
   }
 
@@ -2579,6 +2793,14 @@ function install(ctx, cfg, logger, modelBridge) {
     }
   }
   logger.info?.(`[codebuddy] 已注册 CodeBuddy 渠道 ${[PROVIDER, ...aliasOk].join('/')}（${FALLBACK_MODELS.length} 个兜底模型，凭据复用 Channel Pack 的 buddy 账号）`)
+
+  // 启动后台探测（延迟 15 秒，避开启动高峰）。失败/被墙都静默，
+  // 绝不影响渠道注册本身——这个功能只影响"列表里少几个坏模型"。
+  let probeTimer = null
+  if (autoProbeModels) {
+    probeTimer = setTimeout(() => { probeTimer = null; void runModelProbe() }, 15_000)
+    if (probeTimer && typeof probeTimer.unref === 'function') probeTimer.unref()
+  }
 
   // 自检路由：确认渠道与模型确实挂上了（排查「模型没了」这类问题用）
   ctx.inject(['webServer'], (scoped) => {
@@ -2665,6 +2887,8 @@ function install(ctx, cfg, logger, modelBridge) {
   })()
 
   return () => {
+    probeStopped = true
+    try { if (probeTimer) clearTimeout(probeTimer) } catch { /* ignore */ }
     try { if (petBalance && typeof petBalance.stop === 'function') petBalance.stop() } catch { /* ignore */ }
     try { if (registration && typeof registration.dispose === 'function') registration.dispose()
       else if (typeof registration === 'function') registration() } catch { /* ignore */ }
