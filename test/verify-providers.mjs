@@ -124,15 +124,25 @@ function boot({ config = {}, models = REMOTE_MODELS } = {}) {
 
 // ─────────────────────────────────────────────────────────────
 
-// 1) 默认配置：只能注册一个渠道
+// 1) 默认配置：注册两个渠道（CodeBuddy + 豆包网页版）
 {
   const { adapters, configurable } = boot()
   const names = [...adapters.keys()]
-  check('默认只注册 1 个 provider', names.length === 1, names.join(','))
-  check('默认 provider 是 codebuddy', names[0] === 'codebuddy', names[0])
+  check('默认注册 codebuddy 与 doubao-web 两个 provider',
+    names.length === 2 && names.includes('codebuddy') && names.includes('doubao-web'), names.join(','))
+  check('默认 provider 是 codebuddy（主渠道先注册）', names[0] === 'codebuddy', names[0])
   check('默认不注册 buddy 别名', !names.includes('buddy'), names.join(','))
-  check('registerConfigurableProviders 只有 1 条', configurable.length === 1, String(configurable.length))
+  check('registerConfigurableProviders 有 2 条', configurable.length === 2, String(configurable.length))
   check('可配置条目 provider=codebuddy', configurable[0]?.provider === 'codebuddy', configurable[0]?.provider)
+  check('可配置条目含 doubao-web',
+    configurable.some((c) => c && c.provider === 'doubao-web'), JSON.stringify(configurable.map((c) => c && c.provider)))
+}
+
+// 1b) doubaoWeb: false 时只剩 CodeBuddy（用户的逃生口）
+{
+  const { adapters } = boot({ config: { doubaoWeb: false } })
+  const names = [...adapters.keys()]
+  check('doubaoWeb:false 时不注册豆包渠道', names.length === 1 && names[0] === 'codebuddy', names.join(','))
 }
 
 // 2) 主渠道显示名
@@ -148,7 +158,7 @@ function boot({ config = {}, models = REMOTE_MODELS } = {}) {
 {
   const { adapters } = boot({ config: { aliases: ['buddy'] } })
   const names = [...adapters.keys()]
-  check('配置 aliases 后注册 2 个 provider', names.length === 2, names.join(','))
+  check('配置 aliases 后注册 3 个 provider（codebuddy + buddy + doubao-web）', names.length === 3, names.join(','))
   const a = adapters.get('codebuddy').providerInfo('codebuddy')
   const b = adapters.get('buddy').providerInfo('buddy')
   check('主渠道与别名显示名不同', a.name !== b.name, a.name + ' vs ' + b.name)

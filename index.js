@@ -73,6 +73,7 @@ import {
   shouldProbe,
   NOT_MODEL_FAULT_CODES,
 } from './src/model-health.js'
+import { createDoubaoProvider } from './src/doubao-provider.js'
 
 const PROVIDER = 'codebuddy'
 const DISPLAY_NAME = 'CodeBuddy (腾讯免费)'
@@ -2802,6 +2803,29 @@ function install(ctx, cfg, logger, modelBridge) {
     if (probeTimer && typeof probeTimer.unref === 'function') probeTimer.unref()
   }
 
+  // ---- 豆包（网页版）：同一插件里的第二个 provider ----
+  //
+  // 独立注册、独立 try/catch：两边任何一方出问题都不能连累另一方。
+  // 它只在真正调用模型时才连浏览器，插件加载阶段完全不碰网络——
+  // 否则没装/没开浏览器的人会看到一条莫名其妙的报错。
+  //
+  // 关掉：配置里写 `doubaoWeb: false`。
+  let doubaoProvider = null
+  let doubaoRegistration = null
+  if (cfg.doubaoWeb !== false) {
+    try {
+      doubaoProvider = createDoubaoProvider({ cfg, logger })
+      doubaoRegistration = ctx.llm.registerAdapter(['doubao-web'], doubaoProvider.adapter)
+      ctx.llm.registerConfigurableProviders?.([
+        { provider: 'doubao-web', displayName: doubaoProvider.displayName, settingsNs: 'doubao-web', settingsPath: [] },
+      ])
+      logger.info?.('[codebuddy] 已注册豆包（网页版）渠道 doubao-web（本机浏览器 CDP，用你自己的豆包登录态）')
+    } catch (error) {
+      doubaoRegistration = null
+      logger.warn?.('[codebuddy] 豆包（网页版）渠道注册失败，已跳过：' + String((error && error.message) || error))
+    }
+  }
+
   // 自检路由：确认渠道与模型确实挂上了（排查「模型没了」这类问题用）
   ctx.inject(['webServer'], (scoped) => {
     const server = scoped && scoped.webServer ? scoped.webServer
@@ -2895,5 +2919,7 @@ function install(ctx, cfg, logger, modelBridge) {
     for (const r of aliasRegistrations) {
       try { if (r && typeof r.dispose === 'function') r.dispose() } catch { /* ignore */ }
     }
+    try { if (doubaoRegistration && typeof doubaoRegistration.dispose === 'function') doubaoRegistration.dispose() } catch { /* ignore */ }
+    try { if (doubaoProvider && typeof doubaoProvider.dispose === 'function') doubaoProvider.dispose() } catch { /* ignore */ }
   }
 }

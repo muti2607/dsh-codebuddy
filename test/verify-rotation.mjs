@@ -30,7 +30,12 @@ function makeCtx() {
   const fake = {
     logger: { info: () => {}, warn: () => {} },
     llm: {
-      registerAdapter(providers, adapter) { fake.adapter = adapter; return { dispose() {} } },
+      // 只认 codebuddy：本插件现在还注册了第二个 provider（doubao-web），
+      // 无脑取"最后一个"会拿到豆包适配器，测的就不是换号逻辑了。
+      registerAdapter(providers, adapter) {
+        if (Array.isArray(providers) && providers.includes('codebuddy')) fake.adapter = adapter
+        return { dispose() {} }
+      },
       registerConfigurableProviders() {},
     },
     credentials: {
