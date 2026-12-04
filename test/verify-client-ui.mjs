@@ -16,7 +16,9 @@ const checks = {
   '有 hero 页头': css.includes('.cb_hero'),
   '有渐变标题': css.includes('-webkit-background-clip:text'),
   '卡片双层 bezel': css.includes('inset 0 1px 0 rgb(255 255 255'),
-  'hover 抬升': css.includes('transform:translateY(-2px)'),
+  // 按意图断言：卡片 hover 要有向上的位移，具体抬几像素是设计细节，
+  // 写死 -2px 会让每次调视觉都变成一次"测试失败"（改版时踩过）。
+  'hover 抬升': /\.cb_card:hover\{[^}]*translateY\(-\d+(?:\.\d+)?px\)/.test(css),
   '按钮 primary 变体': css.includes('.cb_btn.primary'),
   '按钮 ghost 变体': css.includes('.cb_btn.ghost'),
   'mini 按钮含 danger': css.includes('.cb_mini.danger'),
