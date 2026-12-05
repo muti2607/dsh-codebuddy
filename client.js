@@ -121,6 +121,7 @@ window.__ModuleLoader__.load({
         modelDisable: '停用',
         modelLegacy: '旧',
         modelLegacyHint: '腾讯已从官方模型列表撤下，但接口仍可调用，所以保留在这里',
+        modelCreditsHint: '积分倍率：该模型每单位 token 消耗的积分倍数，越小越省。数字来自腾讯模型目录',
         modelsAllDisabled: '所有模型都已停用，模型选择器里将看不到这个分组；点「全部启用」可恢复。',
         modelsNote: '改动立即生效。模型选择器如果还显示旧列表，关掉重开一次即可。',
       },
@@ -218,6 +219,7 @@ window.__ModuleLoader__.load({
         modelDisable: 'Disable',
         modelLegacy: 'legacy',
         modelLegacyHint: 'Tencent removed it from the official model list, but the API still accepts it, so it stays here',
+        modelCreditsHint: 'Credit multiplier: how many credits this model spends per token. Lower is cheaper. Value comes from Tencent\'s model catalogue',
         modelsAllDisabled: 'All models are disabled, so this group disappears from the picker. Use "Enable all" to restore.',
         modelsNote: 'Changes take effect immediately. If the picker still shows the old list, reopen it.',
       },
@@ -377,6 +379,10 @@ window.__ModuleLoader__.load({
 .cb_modrow .cb_mini{opacity:.42;border-color:transparent;background:transparent;box-shadow:none;transition:opacity .16s ease,border-color .16s ease,background .16s ease,color .16s ease,transform .12s ease}
 .cb_modrow:hover .cb_mini,.cb_modrow .cb_mini:focus-visible{opacity:1;border-color:color-mix(in srgb,var(--dsw-alias-border-l2) 88%,transparent);background:color-mix(in srgb,var(--dsw-alias-bg-layer-3) 78%,transparent)}
 .cb_modrow.off .cb_mini{opacity:.62}
+/* 积分倍率：右对齐等宽数字，选中模型时一眼可比 */
+.cb_modcredits{margin-left:auto;font-size:10.5px;font-weight:640;font-variant-numeric:tabular-nums;color:var(--dsw-alias-state-business-primary);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 9%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 26%,transparent);padding:1px 7px;border-radius:999px;white-space:nowrap;flex:none}
+.cb_modcredits.float{color:var(--dsw-alias-label-tertiary);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 66%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-border-l1) 92%,transparent);font-weight:560}
+.cb_modrow.off .cb_modcredits{opacity:.7}
 `
 
     function SettingsPage(props) {
@@ -865,6 +871,12 @@ window.__ModuleLoader__.load({
                   // 远端目录已撤、但接口仍认的模型：标出来，免得以为界面错乱
                   m.legacy ? h('span', { className: 'cb_modlegacy', title: t('modelLegacyHint') },
                     t('modelLegacy')) : null),
+                // 积分倍率：挑模型时最该看到的信息。空串表示上游没给这个模型的倍率，
+                // 宁可不显示，也不写个 0 或「免费」——那会让人误以为不扣积分。
+                m.credits ? h('span', {
+                  className: 'cb_modcredits' + (/^浮动$/.test(m.credits) ? ' float' : ''),
+                  title: t('modelCreditsHint'),
+                }, m.credits) : null,
                 h('button', {
                   className: 'cb_mini' + (m.enabled ? '' : ' muted'),
                   disabled: modelsBusy,

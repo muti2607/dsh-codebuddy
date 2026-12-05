@@ -106,9 +106,15 @@ try {
     /writeSnapshot\(\s*home\(\),\s*snapName/.test(indexSrc),
     'GET /api/cb/credits 成功后必须写快照',
   )
+  // 目录快照的键带版本号（catalogue-v2）。读写必须用同一个键：
+  // 键对不上时不会报错，只会"缓存永远命中不了"，属于看不出来的退化。
   assert.ok(
-    /readSnapshot\(\s*accountHome\(\),\s*'catalogue'/.test(indexSrc),
+    /readSnapshot\(\s*accountHome\(\),\s*'catalogue-v2'/.test(indexSrc),
     'ensureCatalogue 冷启动必须读目录快照',
+  )
+  assert.ok(
+    /writeSnapshot\(\s*accountHome\(\),\s*'catalogue-v2'/.test(indexSrc),
+    '目录快照的读和写必须用同一个键（否则缓存永远不命中）',
   )
   assert.ok(
     /state\.catalogueSource === 'remote'/.test(indexSrc),

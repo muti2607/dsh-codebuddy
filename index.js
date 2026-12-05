@@ -269,6 +269,19 @@ export const FALLBACK_MODELS = [
 const GENERIC_EFFORTS = ['low', 'high']
 
 /**
+ * 把目录里的 credits 转成给人看的倍率文案。
+ *
+ * 目录给的是 "x0.29" 这种形式，含义是「该模型每单位 token 消耗 0.29 倍积分」。
+ * auto 没有这个字段，但上游描述明说它的倍率是浮动的（"积分倍率随之浮动"），
+ * 所以单独给它一个「浮动」而不是留空——留空会被读成"免费"。
+ */
+function formatCredits(modelId, credits) {
+  const raw = String(credits == null ? '' : credits).trim()
+  if (raw) return raw.replace(/^x/i, '×')
+  return String(modelId) === 'auto' ? '浮动' : ''
+}
+
+/**
  * 静态确认「已下线」、任何账号都用不了的模型。
  *
  * 2026-11-22 与 2026-12-01 两次实测（对 /v2/chat/completions 逐个发请求）：
@@ -1919,6 +1932,11 @@ function install(ctx, cfg, logger, modelBridge) {
         out.push({
           id: String(m.id),
           name: String(m.name || m.id),
+          // 积分倍率：目录里叫 credits，形如 "x0.29"（x0.29 = 该模型每 token 消耗
+          // 0.29 倍积分）。不是每个模型都有：auto 是"倍率浮动"，代码补全类模型没有。
+          // 原样保留字符串，不要在解析阶段做数学换算——倍率的语义属于上游，
+          // 换算一次就会和界面对不上。
+          credits: typeof m.credits === 'string' ? String(m.credits).trim() : '',
           contextWindow: declaredWindow,
           maxOutputTokens: fallback ? Math.min(readNumber(m.maxOutputTokens) || fallback.maxOutputTokens, fallback.maxOutputTokens) : readNumber(m.maxOutputTokens),
           supportsImages: m.supportsImage === true || m.supportsVision === true || true,
@@ -2071,7 +2089,9 @@ function install(ctx, cfg, logger, modelBridge) {
     // 目录能让第一屏立刻渲染出正确的模型列表（含图标与名字），随后后台刷新。
     // 只在「没有内存值」时读盘，热路径不会多一次文件 IO。
     if (entry.value === null) {
-      const snap = readSnapshot(accountHome(), 'catalogue', 30 * 24 * 3600_000)
+      // 快照键带版本号：1.8.6 的快照没有 credits 字段，沿用会让积分倍率永远显示不出来。
+          // 升一个键等于让旧缓存自然失效，比"发现缺字段再清缓存"可靠。
+          const snap = readSnapshot(accountHome(), 'catalogue-v2', 30 * 24 * 3600_000)
       if (snap && Array.isArray(snap.value) && snap.value.length > 0) {
         entry.value = snap.value;
         entry.at = snap.at;
@@ -2091,7 +2111,7 @@ function install(ctx, cfg, logger, modelBridge) {
           // 只缓存「真从远端拿到」的目录：兜底表不是远端事实，落盘会让
           // 某次网络故障时的应急清单长期冒充真相。
           try {
-            if (state.catalogueSource === 'remote') writeSnapshot(accountHome(), 'catalogue', value);
+            if (state.catalogueSource === 'remote') writeSnapshot(accountHome(), 'catalogue-v2', value);
           } catch {}
           return value;
         })
@@ -2176,12 +2196,18 @@ function install(ctx, cfg, logger, modelBridge) {
       const list = await ensureModels()
       // 用调用方给的 provider 名回填，别名（如 buddy）才不会串成 codebuddy
       const pid = provider || PROVIDER
-      return list.map((m) => ({
-        provider: pid,
-        id: m.id,
-        name: m.name,
-        inputModalities: MODALITIES,
-      }))
+      return list.map((m) => {
+        // 倍率直接拼进显示名：模型选择器里只有 name 一个可见字段，
+        // 不拼进去的话「选哪个划算」这件事在选择的那一刻完全看不到。
+        const meta = metaFor(m.id)
+        const credits = formatCredits(m.id, meta && meta.credits)
+        return {
+          provider: pid,
+          id: m.id,
+          name: credits ? `${m.name}  ${credits}` : m.name,
+          inputModalities: MODALITIES,
+        }
+      })
     },
 
     async resolveModel(provider, model) {
@@ -2740,6 +2766,8 @@ function install(ctx, cfg, logger, modelBridge) {
         enabled: m.enabled !== false,
         // legacy = 远端目录没列出、但接口仍然认的模型（用兜底表补回来的）
         legacy: m.legacy === true,
+        // 积分倍率（如 ×0.29）。空串表示上游没给，界面上不显示。
+        credits: formatCredits(m.id, m.credits),
       }))
     }
     // 被自动隐藏的模型（设置页可以据此提示「已隐藏 N 个不可用模型」）

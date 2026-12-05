@@ -25,8 +25,8 @@ const check = (name, ok, detail) => {
 // 远端目录（真实抓到的 name 冲突原样保留）
 const REMOTE_MODELS = [
   { id: 'auto', name: 'Auto', supportsToolCall: true, maxInputTokens: 240000, maxOutputTokens: 32000 },
-  { id: 'hy4std', name: 'Hy4', supportsToolCall: true, maxInputTokens: 240000, maxOutputTokens: 32000 },
-  { id: 'hy4flash', name: 'Hy4 flash', supportsToolCall: true, maxInputTokens: 240000, maxOutputTokens: 32000 },
+  { id: 'hy4std', name: 'Hy4', supportsToolCall: true, maxInputTokens: 240000, maxOutputTokens: 32000, credits: 'x0.29' },
+  { id: 'hy4flash', name: 'Hy4 flash', supportsToolCall: true, maxInputTokens: 240000, maxOutputTokens: 32000, credits: 'x0.03' },
   { id: 'hy4flash-free', name: 'Hy4 flash', supportsToolCall: true, maxInputTokens: 240000, maxOutputTokens: 32000 },
   { id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash', supportsToolCall: true, maxInputTokens: 240000, maxOutputTokens: 32000 },
 ]
@@ -165,7 +165,10 @@ function boot({ config = {}, models = REMOTE_MODELS } = {}) {
   const remoteIds = REMOTE_MODELS.map((r) => r.id)
   check('远端模型全都在列表里', remoteIds.every((id) => byId.has(id)), remoteIds.join(','))
   check('列表不少于远端条数', models.length >= REMOTE_MODELS.length, String(models.length))
-  check('hy4flash 保持原名', byId.get('hy4flash')?.name === 'Hy4 flash', byId.get('hy4flash')?.name)
+  // 名字后面会拼积分倍率（×0.03），所以按前缀 + 后缀两段断言，
+  // 不再要求整体相等——否则每次目录多一个字段就要改测试。
+  check('hy4flash 保持原名', /^Hy4 flash\s+×0\.03$/.test(byId.get('hy4flash')?.name || ''), byId.get('hy4flash')?.name)
+  check('模型名带积分倍率', /×0\.29$/.test(byId.get('hy4std')?.name || ''), byId.get('hy4std')?.name)
   check('hy4flash-free 加了 (free)', byId.get('hy4flash-free')?.name === 'Hy4 flash (free)',
     byId.get('hy4flash-free')?.name)
   const names = models.map((m) => m.name)
@@ -180,7 +183,7 @@ function boot({ config = {}, models = REMOTE_MODELS } = {}) {
   const { adapters } = boot()
   const adapter = adapters.get('codebuddy')
   const resolved = await adapter.resolveModel('codebuddy', 'hy4flash-free')
-  check('resolveModel 名字带 (free)', resolved.name === 'Hy4 flash (free)', resolved.name)
+  check('resolveModel 名字带 (free)', /^Hy4 flash \(free\)/.test(resolved.name), resolved.name)
   check('resolveModel id 不变', resolved.id === 'hy4flash-free', resolved.id)
 }
 
@@ -346,6 +349,16 @@ function boot({ config = {}, models = REMOTE_MODELS } = {}) {
   check('补回的模型默认启用', hy3 && hy3.enabled === true)
   const auto = (detail.body.models || []).find((m) => m.id === 'auto')
   check('远端原模型不带 legacy', auto && auto.legacy === false, JSON.stringify(auto))
+
+  // 积分倍率要一路传到设置页：目录 credits "x0.29" → 接口 credits "×0.29"。
+  // 这条链断在任一环都只表现为"界面上没有倍率"，不报错，所以钉死。
+  const hy4std = (detail.body.models || []).find((m) => m.id === 'hy4std')
+  check('接口把目录的 credits 转成倍率文案', hy4std && hy4std.credits === '×0.29', JSON.stringify(hy4std && hy4std.credits))
+  // auto 在上游没有 credits 字段，但描述里写明"积分倍率随之浮动"，所以单独标「浮动」
+  check('auto 标成「浮动」而不是留空', auto && auto.credits === '浮动', JSON.stringify(auto && auto.credits))
+  // 既非 auto、上游也没给倍率的模型：必须是空串——不能编成 0 或「免费」
+  const plain = (detail.body.models || []).find((m) => m.id === 'deepseek-v4.1-flash')
+  check('没有倍率的模型给空串而不是编造值', plain && plain.credits === '', JSON.stringify(plain && plain.credits))
 
   await call('/api/cb/models', 'POST', { modelId: 'hy3', enabled: false })
   const after = await adapters.get('codebuddy').listModels('codebuddy')
