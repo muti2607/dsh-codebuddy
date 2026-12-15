@@ -57,6 +57,19 @@ export const PRODUCTS = {
     appendSessionParams: true,
     pluginVersion: '5.5.2',
   },
+  // TRAE（字节）：登录走 src/trae.js 的本地回调流程，这里只提供产品元信息，
+  // 让积分/账号池那些按 PRODUCTS[provider] 查找的地方能拿到它。
+  trae: {
+    id: 'trae',
+    platform: 'trae-ai',
+    endpoint: 'https://api.trae.cn',
+    apiDomain: 'api.trae.cn',
+    userAgent: 'Trae/0.1.52',
+    productCode: 'trae',
+    defaultCredentialRef: 'TRAE_ACCESS_TOKEN',
+    appendSessionParams: false,
+    pluginVersion: '2.3.62834',
+  },
 }
 
 export function productOf(id) {

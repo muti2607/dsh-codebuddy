@@ -32,6 +32,7 @@ window.__ModuleLoader__.load({
         sub: '点「添加账号」后浏览器会打开登录页，确认即完成，无需复制任何内容。',
         add: '添加账号',
         addWork: '添加 WorkBuddy',
+        addTrae: '添加 TRAE',
         waiting: '等待浏览器授权…',
         waitingHint: '浏览器没有自动打开？点下面的链接手动前往',
         openManual: '打开登录页',
@@ -133,6 +134,7 @@ window.__ModuleLoader__.load({
         sub: 'Click "Add account" and confirm in the browser that opens. Nothing to copy.',
         add: 'Add account',
         addWork: 'Add WorkBuddy',
+        addTrae: 'Add TRAE',
         waiting: 'Waiting for browser sign-in…',
         waitingHint: 'Browser did not open? Use the link below',
         openManual: 'Open sign-in page',
@@ -572,8 +574,10 @@ window.__ModuleLoader__.load({
             const first = results.find((x) => x.status === 'failed')
             throw new Error((first && first.message) || t('claimFailed'))
           }
-          // 领取成功后余额与签到状态都变了，必须重查；否则界面仍是旧的「可领取」
-          loadCredits()
+          // 领取成功后余额与签到状态都变了，必须重查；否则界面仍是旧的「可领取」。
+          // 这里必须带 fresh=1 —— 否则 Hits 到磁盘快照（旧余额），
+          // 用户点完领取看到的还是原来的数字（实测就是这个现象）。
+          loadCredits(false, true)
         } catch (e) {
           setClaimMsg(t('claimFailed') + ': ' + String(e.message || e))
         } finally { setClaiming(false) }
@@ -805,7 +809,10 @@ window.__ModuleLoader__.load({
             }, busy === 'login' ? t('waiting') : t('add')),
             h('button', {
               className: 'cb_btn', disabled: !!busy, onClick: () => startLogin('workbuddy'),
-            }, t('addWork'))),
+            }, t('addWork')),
+            h('button', {
+              className: 'cb_btn', disabled: !!busy, onClick: () => startLogin('trae'),
+            }, t('addTrae'))),
           rows.length
             ? h('div', { className: 'cb_grid' }, rows.map((a) => h('div', {
               key: a.id, className: 'cb_card' + (a.enabled ? '' : ' dim'),

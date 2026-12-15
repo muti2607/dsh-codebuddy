@@ -20,7 +20,9 @@ const checks = {
   // ── 积分 ──
   '积分查询走 /credits': src.includes("api('/credits'"),
   '领取走 /credits/claim': src.includes("api('/credits/claim'"),
-  '领取后重查余额': /claimCredits[\s\S]{0,900}loadCredits\(\)/.test(src),
+  // 领取后必须**带 fresh** 重查：不带 fresh 会命中磁盘快照，界面显示旧余额
+  // （实测：点完领取积分数字不变，就是这个原因）。
+  '领取后带 fresh 重查余额': /claimCredits[\s\S]{0,1200}loadCredits\(false,\s*true\)/.test(src),
   '不落盘积分': !/localStorage/.test(src),
   // ── 自更新 ──
   '只有可更新时才给「立即更新」按钮': /update && update\.available && update\.updatable\s*\?/.test(src),

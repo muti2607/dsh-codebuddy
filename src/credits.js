@@ -227,6 +227,10 @@ export async function fetchCreditBalance(product, credential, signal) {
  *   credit:number, streakDays:number, message:string}>}
  */
 async function __raw_claimDailyCredit(product, credential, signal) {
+  if (product && product.id === 'trae') {
+    const { claimTraeDailyCredit } = await import('./trae.js')
+    return claimTraeDailyCredit(credential)
+  }
   let body
   try {
     body = await postJson(product, credential, DAILY_CHECKIN_PATH, signal)
@@ -260,6 +264,11 @@ async function __raw_claimDailyCredit(product, credential, signal) {
  * 不把整个结果打成错误（余额查不到时仍能显示签到进度）。
  */
 async function __raw_fetchCreditOverview(product, credential, signal) {
+  // TRAE 是字节的协议，与腾讯的 billing 完全不同；走自己的模块。
+  if (product && product.id === 'trae') {
+    const { fetchTraeCreditOverview } = await import('./trae.js')
+    return fetchTraeCreditOverview(credential, signal)
+  }
   const [balance, checkin] = await Promise.all([
     fetchCreditBalance(product, credential, signal).then(
       (value) => ({ ok: true, value }),

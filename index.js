@@ -38,6 +38,7 @@ import {
   readLocalVersion,
 } from './src/updater.js'
 import { PRODUCTS, beginBuddyLogin, completeBuddyLogin, openBrowser } from './src/buddy-login.js'
+import { startTraeLogin } from './src/trae.js'
 import { fetchCreditOverview, claimDailyCredit } from './src/credits.js'
 // dsh-pet 余额查询兼容层：把 codebuddy 的积分接进它的桌宠气泡。
 // 没装 dsh-pet 时整条路径静默跳过（registerPetBalance 返回 null）。
@@ -1215,7 +1216,12 @@ function installLoginRoutes(ctx, cfg, logger, modelBridge) {
   /** 后台把剩余两步跑完：拿到 token+account 后写凭据库并登记账号。 */
   function finishLogin(rec) {
     rec.controller = new AbortController()
-    rec.promise = completeBuddyLogin(rec.state, { product: rec.product, signal: rec.controller.signal })
+    // TRAE 是本地回调式：结果由 startTraeLogin() 返回的 result promise 给出；
+    // 其余产品仍是轮询腾讯的 token/account 两个接口。
+    const pending = rec.traeLogin
+      ? rec.traeLogin.result
+      : completeBuddyLogin(rec.state, { product: rec.product, signal: rec.controller.signal })
+    rec.promise = pending
       .then(async (done) => {
         // 不再因为「没有 credentials 服务」而失败：凭据写进插件自己的库，
         // 服务存在就顺带写一份。这条曾经是「浏览器显示登录成功、账号列表却
@@ -1279,7 +1285,16 @@ function installLoginRoutes(ctx, cfg, logger, modelBridge) {
                 return json(200, { ok: true, reused: true, ...publicView(rec) })
               }
             }
-            const begun = await beginBuddyLogin({ product })
+            // TRAE 走本地回调式登录（起 127.0.0.1 回调服务器，浏览器授权后回跳）；
+            // 腾讯两家用轮询。拿到 loginUrl 之后流程一致。
+            let begun
+            let traeLogin = null
+            if (product.id === 'trae') {
+              traeLogin = await startTraeLogin({ product })
+              begun = { loginUrl: traeLogin.loginUrl, state: null }
+            } else {
+              begun = await beginBuddyLogin({ product })
+            }
             const accountId = newAccountId(product.id)
             const credentialRef = newCredentialRef(product.id)
             // 默认替用户直接开浏览器；配置 autoOpenBrowser:false 时只回 loginUrl，
@@ -1293,6 +1308,7 @@ function installLoginRoutes(ctx, cfg, logger, modelBridge) {
               provider: product,
               product,
               state: begun.state,
+              traeLogin,
               loginUrl: begun.loginUrl,
               browserOpened: opened,
               status: 'pending',
@@ -1456,6 +1472,9 @@ function installLoginRoutes(ctx, cfg, logger, modelBridge) {
               }
               const result = await claimDailyCredit(product, credential)
               results.push({ ...base, ...result })
+              // 领取后必须让磁盘快照失效：否则紧接着的 /credits（哪怕不带 fresh）
+              // 仍会命中旧余额，用户点完领取看到的还是原来的数字。
+              try { dropSnapshot(home(), `credits-${account.id}`) } catch { /* ignore */ }
             }
             const gained = results.reduce((sum, r) => sum + (r.status === 'claimed' ? r.credit : 0), 0)
             logger.info?.(`[codebuddy] 领取积分：${results.map((r) => `${r.nickname || r.accountId}=${r.status}`).join(', ')}`)
@@ -1512,6 +1531,8 @@ function installLoginRoutes(ctx, cfg, logger, modelBridge) {
     // 卸载时取消所有在途登录，避免插件已停用还在轮询/回写凭据
     for (const rec of logins.values()) {
       try { rec.controller?.abort() } catch { /* ignore */ }
+      // TRAE 的回调服务器要一起关掉，否则 18080 端口会一直被占着
+      try { rec.traeLogin?.close?.() } catch { /* ignore */ }
     }
     logins.clear()
     try { dispose?.() } catch { /* ignore */ }
@@ -2838,6 +2859,55 @@ function install(ctx, cfg, logger, modelBridge) {
     if (probeTimer && typeof probeTimer.unref === 'function') probeTimer.unref()
   }
 
+  // ---- 每日自动领取积分（buddy / workbuddy / trae 都支持） ----
+  //
+  // 启动 30 秒后跑一遍，之后每 6 小时一遍。先查签到状态，只有
+  // 「活动进行中且今天还没领」才真去领——否则每天第一次跑就会打到
+  // 「已领过」的业务码上。服务端本身幂等，这里只是少发无谓请求。
+  // 关掉：配置里写 autoClaimCredits: false。
+  let autoClaimTimer = null
+  let autoClaimTick = null
+  let autoClaimStopped = false
+  const runAutoClaim = async () => {
+    if (autoClaimStopped) return
+    try {
+      if (isTempHome(stateHome())) return
+      const accounts = readAccounts(stateHome()).filter((a) => a.enabled !== false)
+      for (const account of accounts) {
+        if (autoClaimStopped) return
+        const product = PRODUCTS[account.provider] || PRODUCTS.buddy
+        const resolved = await readCredValue(account.credentialRef)
+        if (!resolved || typeof resolved.value !== 'string') continue
+        let credential
+        try { credential = JSON.parse(resolved.value) } catch { continue }
+        if (!credential || typeof credential.access_token !== 'string') continue
+        try {
+          const overview = await fetchCreditOverview(product, credential)
+          const checkin = overview && overview.checkin
+          if (!checkin || !checkin.canClaim) continue
+          const result = await claimDailyCredit(product, credential)
+          if (result && result.status === 'claimed') {
+            logger.info?.(`[codebuddy] 自动领取积分：${account.nickname || account.id} +${result.credit}`)
+            // 余额变了，磁盘快照必须失效，否则设置页还显示旧数字
+            try { dropSnapshot(stateHome(), `credits-${account.id}`) } catch { /* ignore */ }
+          }
+        } catch (error) {
+          logger.warn?.(`[codebuddy] 自动领取失败（${account.nickname || account.id}）：`
+            + String((error && error.message) || error))
+        }
+      }
+    } catch { /* 自动领取失败不影响其他功能 */ }
+  }
+  if (cfg.autoClaimCredits !== false) {
+    autoClaimTimer = setTimeout(() => {
+      autoClaimTimer = null
+      void runAutoClaim()
+    }, 30_000)
+    if (autoClaimTimer && typeof autoClaimTimer.unref === 'function') autoClaimTimer.unref()
+    autoClaimTick = setInterval(() => { void runAutoClaim() }, 6 * 3600_000)
+    if (autoClaimTick && typeof autoClaimTick.unref === 'function') autoClaimTick.unref()
+  }
+
   // 自检路由：确认渠道与模型确实挂上了（排查「模型没了」这类问题用）
   ctx.inject(['webServer'], (scoped) => {
     const server = scoped && scoped.webServer ? scoped.webServer
@@ -2924,7 +2994,10 @@ function install(ctx, cfg, logger, modelBridge) {
 
   return () => {
     probeStopped = true
+    autoClaimStopped = true
     try { if (probeTimer) clearTimeout(probeTimer) } catch { /* ignore */ }
+    try { if (autoClaimTimer) clearTimeout(autoClaimTimer) } catch { /* ignore */ }
+    try { if (autoClaimTick) clearInterval(autoClaimTick) } catch { /* ignore */ }
     try { if (petBalance && typeof petBalance.stop === 'function') petBalance.stop() } catch { /* ignore */ }
     try { if (registration && typeof registration.dispose === 'function') registration.dispose()
       else if (typeof registration === 'function') registration() } catch { /* ignore */ }

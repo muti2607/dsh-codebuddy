@@ -259,6 +259,57 @@ MIT
 
 ## 更新日志
 
+### 1.8.9
+
+**新增 TRAE（字节）账号登录 + 每日自动领取积分 + 领取后立刻刷新余额。**
+
+#### TRAE 账号
+
+设置页账号区多了「添加 TRAE」按钮。登录方式和 CodeBuddy/WorkBuddy 不同，
+是**本地回调**式的：
+
+1. 起一个监听 `127.0.0.1:18080` 的回调服务器（被占就自动换随机端口）
+2. 把带 `machine_id` / `device_id` 的授权页 URL 交给浏览器
+3. 授权完成后浏览器回跳 `http://127.0.0.1:PORT/authorize?...`，回调里带
+   `refreshToken` / `userJwt`
+4. 拿 refreshToken 调 `ExchangeToken` 换 accessToken，再调 `GetUserInfo` 取
+   uid / 脱敏手机号 / 邮箱
+
+积分接口（与腾讯那套完全不同，单独一个模块 `src/trae.js`）：
+
+| 用途 | 路径 |
+| --- | --- |
+| 签到状态 | `POST https://api.trae.cn/trae/api/v2/ug/checkin_credits/status` |
+| 领取 | `POST .../checkin_credits/claim` |
+| 余额 | `POST .../pay/ide_user_ent_usage` |
+
+设备身份（`X-Device-Id` / `X-Market-User-Id` / `Vscode-Sessionid`）由 uid
+用 SHA-256 推导——同一账号必须稳定，否则会被判风险。
+
+#### 每日自动领取
+
+启动 30 秒后跑一遍，之后每 6 小时一遍。先查签到状态，只有「活动进行中且今天
+还没领」才真去领（已领过的不用再撞业务码）。buddy / workbuddy / trae 一视同仁。
+配置里 `autoClaimCredits: false` 可关。
+
+#### 领取后立刻更新当前积分
+
+以前点完「领取积分」，界面数字不变——因为：
+
+- 前端 `loadCredits()` 没带 `fresh=1`，会命中磁盘上的余额快照；
+- host 侧领取成功后也没清快照。
+
+两处都修了：领取成功后立刻 `dropSnapshot(credits-<账号>)`，前端改成
+`loadCredits(false, true)` 强制重查。
+
+#### 测试
+
+新增 `test/verify-trae.mjs`（25 组之一）：用假 fetch 模拟三个积分端点与两个
+OAuth 端点，再用**真 HTTP 请求**去敲本地回调服务器，验证整条
+起端口→解析回调→换 token→取用户信息→落凭据 的链路；以及 9074/1005/已签到
+这几个业务码分支。`verify-client` 里「领取后重查余额」的断言也改成要求带
+`fresh`。
+
 ### 1.8.8
 
 **修「上游在回答中途断开连接（terminated），已自动重试 0 次」——断连一次都不重试。**
