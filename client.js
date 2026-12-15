@@ -8,7 +8,7 @@
  *   · 动效只用 transform/opacity，150–300ms
  *
  * 交互：
- *   · 「添加账号 / 添加 WorkBuddy」→ /api/cb/login 拿登录页并自动开浏览器，
+ *   · 「添加账号 / 添加 TRAE」→ /api/cb/login 拿登录页并自动开浏览器，
  *     面板转「等待浏览器授权」，每 1.5s 轮询到 done/failed
  *   · 账号卡片：昵称、可用状态、续期能力、有效期；停用/启用/删除
  *   · 同页显示版本与自更新；两组路由分别硬编码，避免前缀互相遮蔽
@@ -31,7 +31,6 @@ window.__ModuleLoader__.load({
         title: 'CodeBuddy 账号',
         sub: '点「添加账号」后浏览器会打开登录页，确认即完成，无需复制任何内容。',
         add: '添加账号',
-        addWork: '添加 WorkBuddy',
         addTrae: '添加 TRAE',
         waiting: '等待浏览器授权…',
         waitingHint: '浏览器没有自动打开？点下面的链接手动前往',
@@ -135,7 +134,6 @@ window.__ModuleLoader__.load({
         title: 'CodeBuddy accounts',
         sub: 'Click "Add account" and confirm in the browser that opens. Nothing to copy.',
         add: 'Add account',
-        addWork: 'Add WorkBuddy',
         addTrae: 'Add TRAE',
         waiting: 'Waiting for browser sign-in…',
         waitingHint: 'Browser did not open? Use the link below',
@@ -842,9 +840,6 @@ window.__ModuleLoader__.load({
             h('button', {
               className: 'cb_btn primary', disabled: !!busy, onClick: () => startLogin('buddy'),
             }, busy === 'login' ? t('waiting') : t('add')),
-            h('button', {
-              className: 'cb_btn', disabled: !!busy, onClick: () => startLogin('workbuddy'),
-            }, t('addWork')),
             h('button', {
               className: 'cb_btn', disabled: !!busy, onClick: () => startLogin('trae'),
             }, t('addTrae'))),

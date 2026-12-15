@@ -8,6 +8,8 @@ const checks = {
   '注册 settings.section': src.includes("ctx.slots.inject('settings.section'"),
   '注册 locale': src.includes('ctx.locale.register(NS, DICT)'),
   '起登录 /login?provider=': src.includes('/login?provider='),
+  // 用户要求删掉账号区的「添加 WorkBuddy」按钮（后端仍保留 workbuddy 支持）
+  '设置页没有「添加 WorkBuddy」按钮': !src.includes("startLogin('workbuddy')") && !src.includes('addWork'),
   '轮询 /login?accountId=': src.includes('/login?accountId='),
   '账号接口 /accounts': src.includes("'/accounts'"),
   '更新走 apiMain/update': src.includes("apiMain('/update"),
