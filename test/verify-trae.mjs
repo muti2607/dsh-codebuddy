@@ -18,6 +18,8 @@ import {
   fetchTraeCreditOverview,
   claimTraeDailyCredit,
   displayNameOf,
+  hasTraeChatDeviceShape,
+  normalizeTraeChatDevice,
 } from '../src/trae.js'
 import {
   parseTraeModelList,
@@ -108,7 +110,9 @@ const cred = { access_token: 'jwt-abc', refresh_token: 'r-1', uid: 'uid-123', ex
   const started = await startTraeLogin({ callbackPort: 0, product: TRAE, fetcher: fake })
   check('登录返回 URL', /^https:\/\/www\.trae\.cn\/authorization\?/.test(started.loginUrl), started.loginUrl.slice(0, 60))
   check('URL 带 auth_callback_url', started.loginUrl.includes('auth_callback_url='))
-  check('URL 带 machine_id/device_id', /machine_id=[0-9a-f]{32}/.test(started.loginUrl) && /device_id=[0-9a-f]{32}/.test(started.loginUrl))
+  check('URL 带 15 位数字 device_id 与 64 位十六进制 machine_id',
+    /machine_id=[0-9a-f]{64}/.test(started.loginUrl) && /device_id=[1-9]\d{14}/.test(started.loginUrl),
+    started.loginUrl.slice(0, 200))
 
   const port = new URL(started.loginUrl).searchParams.get('auth_callback_url').match(/:(\d+)\//)[1]
   const qs = new URLSearchParams({
@@ -247,11 +251,25 @@ const cred = { access_token: 'jwt-abc', refresh_token: 'r-1', uid: 'uid-123', ex
 
 // ── 请求头：Cloud-IDE-JWT + 设备指纹 ──
 {
-  const h = traeHeaders({ access_token: 'tok', uid: 'uid-1', machine_id: 'a'.repeat(32), device_id: 'b'.repeat(32) }, true)
+  const h = traeHeaders({ access_token: 'tok', uid: 'uid-1', machine_id: 'a'.repeat(64), device_id: '1'.repeat(15) }, true)
   check('Authorization 是 Cloud-IDE-JWT', h.Authorization === 'Cloud-IDE-JWT tok')
   check('带 X-Uid / X-App-Id', h['X-Uid'] === 'uid-1' && h['X-App-Id'] === '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8')
-  check('带 X-Machine-Id / X-Device-Id', h['X-Machine-Id'] === 'a'.repeat(32) && h['X-Device-Id'] === 'b'.repeat(32))
+  check('带 X-Machine-Id / X-Device-Id', h['X-Machine-Id'] === 'a'.repeat(64) && h['X-Device-Id'] === '1'.repeat(15))
   check('Accept 是 SSE', h.Accept === 'text/event-stream')
+}
+
+// ── 旧设备标识迁移：32/32 十六进制 → 15 位数字 + 64 位十六进制 ──
+{
+  const old = { access_token: 'tok', uid: 'uid-1', machine_id: 'a'.repeat(32), device_id: 'b'.repeat(32) }
+  check('旧 32/32 形状被判为不合格', !hasTraeChatDeviceShape(old))
+  const migrated = normalizeTraeChatDevice(old)
+  check('迁移后符合 15/64 形状', hasTraeChatDeviceShape(migrated),
+    `${migrated.device_id}/${String(migrated.machine_id).length}`)
+  check('迁移后的 device_id 是 15 位数字且首位非 0', /^[1-9]\d{14}$/.test(migrated.device_id), migrated.device_id)
+  check('迁移后的 machine_id 是 64 位十六进制', /^[0-9a-f]{64}$/.test(migrated.machine_id), String(migrated.machine_id).slice(0, 20))
+  const again = normalizeTraeChatDevice(old)
+  check('迁移是确定性的（同一凭据两次迁移一致）', again.device_id === migrated.device_id && again.machine_id === migrated.machine_id)
+  check('已合格的凭据原样返回', normalizeTraeChatDevice(migrated) === migrated)
 }
 
 // ── 独立 provider：模型选择器里分组 + 设置页分开列 ──
@@ -264,6 +282,7 @@ const cred = { access_token: 'jwt-abc', refresh_token: 'r-1', uid: 'uid-123', ex
   }), 'utf8')
   const credential = {
     access_token: 'jwt-test', refresh_token: 'r', expires_at: String(Date.now() + 3600_000),
+    // 故意用旧的 32/32 形状：验证加载时自动迁移
     uid: 'uid-test', machine_id: 'a'.repeat(32), device_id: 'b'.repeat(32),
   }
   const adapters = new Map()
@@ -362,6 +381,9 @@ const cred = { access_token: 'jwt-abc', refresh_token: 'r-1', uid: 'uid-123', ex
     check('TRAE 请求体 messages.content 是数组', chatBody && Array.isArray(chatBody.messages[0].content))
     check('TRAE 请求带 Cloud-IDE-JWT', !!chatHeaders && String(chatHeaders.Authorization).startsWith('Cloud-IDE-JWT '))
     check('TRAE 请求 config_name 正确', chatBody && chatBody.config_name === 'glm-5.3' && chatBody.function === 'solo_agent')
+    check('旧 32/32 凭据请求时已自动迁移成 15/64',
+      !!(chatHeaders && /^[1-9]\d{14}$/.test(String(chatHeaders['X-Device-Id'])) && /^[0-9a-f]{64}$/.test(String(chatHeaders['X-Machine-Id']))),
+      JSON.stringify(chatHeaders && { d: chatHeaders['X-Device-Id'], m: String(chatHeaders['X-Machine-Id']).slice(0, 16) }))
   } finally {
     try { dispose() } catch { /* ignore */ }
     globalThis.fetch = realFetch

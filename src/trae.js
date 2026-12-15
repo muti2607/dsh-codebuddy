@@ -105,6 +105,48 @@ function seededDigits(n, seed, salt) {
   return seededStream(seed, salt, n).map((b) => String(b % 10)).join('')
 }
 function deriveDeviceId(uid) { return seededDigits(15, uid, 'devid') }
+
+/**
+ * TRAE CN 聊天接口要求的设备标识形状：15 位数字（首位非 0）device_id +
+ * 64 位十六进制 machine_id。
+ *
+ * 实测（2026-12-15）：同一个账号、同一个 token，用旧的 32 位十六进制
+ * device_id + 32 位 machine_id 请求 llm_utils_chat 会被上游以 4011
+ * 「requests have exceeded the rate limit」拒绝；换成 15 位数字 device_id +
+ * 64 位十六进制 machine_id 立刻 200 并返回正常 SSE 流。
+ * 参考 magpie-community/plugins#2354（2026-12-11 的对照实验）。
+ */
+export function hasTraeChatDeviceShape(credential) {
+  const d = String((credential && credential.device_id) || '')
+  const m = String((credential && credential.machine_id) || '')
+  return /^[1-9]\d{14}$/.test(d) && /^[0-9a-f]{64}$/.test(m)
+}
+
+/**
+ * 把旧凭据（32 位十六进制 device_id/machine_id，或缺失）迁移成聊天接口接受
+ * 的 15/64 形状。迁移是确定性的（同一 uid 每次得到同一个 device_id），
+ * 这样即便写回存储失败，多次请求也不会换设备。
+ */
+export function normalizeTraeChatDevice(credential) {
+  if (!credential || typeof credential !== 'object') return credential
+  if (hasTraeChatDeviceShape(credential)) return credential
+  const uid = String(credential.uid || '')
+  let digits = seededDigits(15, uid || String(credential.access_token || ''), 'chat-device')
+  if (!/^\d{15}$/.test(digits)) digits = '9' + '0'.repeat(14)
+  if (digits[0] === '0') digits = '1' + digits.slice(1)
+  const machineId = crypto
+    .createHash('sha256')
+    .update(`trae-machine:${uid}:${String(credential.machine_id || '')}`, 'utf8')
+    .digest('hex')
+  return { ...credential, device_id: digits, machine_id: machineId }
+}
+
+/** 新登录用的 15 位数字 device_id（首位 1–9）。 */
+function randomDeviceId15() {
+  const bytes = crypto.randomBytes(15)
+  const first = 1 + (bytes[0] % 9)
+  return String(first) + Array.from(bytes.subarray(1), (b) => String(b % 10)).join('')
+}
 function deriveMarketUserId(uid) {
   const bs = seededStream(uid, 'market', 16)
   bs[6] = (bs[6] & 15) | 64
@@ -550,8 +592,10 @@ export async function startTraeLogin({ callbackPort = TRAE_CALLBACK_PORT, produc
   // 允许调用方只传「元信息子集」（例如 PRODUCTS.trae 只有积分字段）——
   // 这里以 TRAE 为底补齐 consoleHost / clientId / ideVersion 等 OAuth 必需项。
   const activeProduct = { ...TRAE, ...(product || {}) }
-  const machineId = crypto.randomBytes(16).toString('hex')
-  const deviceId = crypto.randomBytes(16).toString('hex')
+  // TRAE CN 要求 15 位数字 device_id 和 64 位十六进制 machine_id（旧形状会被
+  // 模型接口以 4011 拒绝，见上面 hasTraeChatDeviceShape 的注释）。
+  const machineId = crypto.randomBytes(32).toString('hex')
+  const deviceId = randomDeviceId15()
   const server = createServer()
   let timer
   let loginUrl = ''

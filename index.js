@@ -43,6 +43,8 @@ import {
   refreshTraeCredential,
   credentialExpiresAtMs as traeCredentialExpiresAtMs,
   isRefreshable as isTraeRefreshable,
+  hasTraeChatDeviceShape,
+  normalizeTraeChatDevice,
 } from './src/trae.js'
 import {
   TRAE_PROVIDER,
@@ -2336,6 +2338,19 @@ function install(ctx, cfg, logger, modelBridge) {
     if (traeState.refreshing) return traeState.refreshing
     traeState.refreshing = (async () => {
       let credential = await loadTraeCredential(ref)
+      // 旧版本登录生成的 device_id/machine_id 是 32/32 十六进制，TRAE 聊天接口
+      // 会以 4011 拒绝（实测换成 15/64 后同一个 token 立刻 200）。读到时候
+      // 就地迁移并写回，用户不必重新登录。
+      if (credential && !hasTraeChatDeviceShape(credential)) {
+        const migrated = normalizeTraeChatDevice(credential)
+        try {
+          await writeCredValue(ref, JSON.stringify(migrated))
+          logger.info?.('[codebuddy] 已把 TRAE 凭据的设备标识迁移成 15/64 形状')
+        } catch (error) {
+          logger.warn?.(`[codebuddy] TRAE 设备标识迁移写回失败：${String((error && error.message) || error)}`)
+        }
+        credential = migrated
+      }
       if (credential) {
         const expAt = traeCredentialExpiresAtMs(credential) ?? 0
         if ((forceRefresh || (expAt > 0 && Date.now() >= expAt - 30_000)) && isTraeRefreshable(credential)) {
