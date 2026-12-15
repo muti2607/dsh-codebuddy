@@ -162,10 +162,12 @@ console.log('— 运行时：严格 cordis 代理下不抛 without inject —')
 
   // attachments 服务：记录被调用的次数，用来证明图片路径真的被执行了
   let attachCalls = 0
+  let lastTarget = null
   const attachments = {
     imageLimits: { maxBytes: 10 * 1024 * 1024 },
-    async readImageRequest(ref) {
+    async readImageRequest(ref, target) {
       attachCalls += 1
+      lastTarget = target
       return { data: Buffer.from([1, 2, 3]), mediaType: 'image/png' }
     },
   }
@@ -212,6 +214,13 @@ console.log('— 运行时：严格 cordis 代理下不抛 without inject —')
     // 若为 0，说明上面两条绿是假的（流程在这之前就返回了）。
     check('图片路径确实被执行了（attachments.readImageRequest 被调用）', attachCalls > 0,
       '调用 ' + attachCalls + ' 次')
+    // 关键：传给 readImageRequest 的 target 必须符合 DSH 的 ImageRequestTarget 契约
+    // （width/height/maxImageBytes/imageTargetBytes）。以前写成 maxBytes，服务端
+    // validateTarget 直接抛 INVALID_ATTACHMENT_REF，图片变 [image unavailable]。
+    check('ImageRequestTarget.maxImageBytes 是正整数', !!lastTarget && Number.isInteger(lastTarget.maxImageBytes) && lastTarget.maxImageBytes > 0, JSON.stringify(lastTarget))
+    check('ImageRequestTarget.imageTargetBytes 是正整数', !!lastTarget && Number.isInteger(lastTarget.imageTargetBytes) && lastTarget.imageTargetBytes > 0, JSON.stringify(lastTarget))
+    check('ImageRequestTarget 不含旧字段 maxBytes', !!lastTarget && !('maxBytes' in lastTarget), JSON.stringify(lastTarget))
+    check('ImageRequestTarget.width/height 是整数', !!lastTarget && Number.isInteger(lastTarget.width) && Number.isInteger(lastTarget.height), JSON.stringify(lastTarget))
   }
 
   if (typeof dispose === 'function') { try { dispose() } catch { /* ignore */ } }

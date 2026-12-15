@@ -259,6 +259,34 @@ MIT
 
 ## 更新日志
 
+### 1.8.14
+
+**修「图片发出去模型收不到」——readImageRequest 的字段名写错了。**
+
+现象：用户在会话里发截图，模型回复「你发的图片在我这边没有加载出来」。截图确实
+收到了（会话日志里有完整的 image 附件记录），插件向 DSH 附件服务要图时失败了，
+于是写成了 `[image unavailable]`。
+
+根因：DSH 的 `ImageRequestTarget` 字段是
+`{ width, height, maxImageBytes, imageTargetBytes }`（见
+`@deepseek-ai/dsh-attachment/src/types.ts`），插件传的是
+`{ width, height, maxBytes }` —— 少了 `maxImageBytes` / `imageTargetBytes`，
+附件服务的 `validateTarget()` 直接抛 `INVALID_ATTACHMENT_REF`。**图片从来没被
+读出来过**（1.8.1 修过「图片路径不执行」，但字段名一直不对）。
+
+实测对照（同一张 1080×2376、426KB 的截图，真实附件存储）：
+
+| target 字段 | 结果 |
+| --- | --- |
+| 旧 `{width,height,maxBytes}` | 抛 `Image request maxImageBytes must be a positive integer.` |
+| 新 `{width,height,maxImageBytes,imageTargetBytes}` | 成功，缩放到 713×1568 / 96KB |
+
+修复：`resolveImageUrls` 的 target 改成正确字段名；两处
+`imageRequestTarget` 兜底实现同步改（原来也写的是 `maxBytes`）。
+
+测试：`verify-cordis-scope` 新增 4 条断言，抓 readImageRequest 实际收到的
+target 并校验字段；反向验证过（改回 `maxBytes` 三条按名字报红）。
+
 ### 1.8.13
 
 **修「codebuddy: 上游在还没开始回答时断开连接（fetch failed），已自动重试 2 次仍未恢复。UNKNOWN」**

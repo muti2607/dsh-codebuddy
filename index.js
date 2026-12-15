@@ -2239,7 +2239,12 @@ function install(ctx, cfg, logger, modelBridge) {
     // 未被声明为支持图像，正常不会走到这里；保留一个保守实现，
     // 避免宿主在校验契约时因缺方法而判整个适配器不合法。
     imageRequestTarget(_provider, _model, image) {
-      return { width: image?.width ?? 0, height: image?.height ?? 0, maxBytes: image?.bytes ?? 0 }
+      return {
+        width: image?.width ?? 0,
+        height: image?.height ?? 0,
+        maxImageBytes: image?.bytes ?? IMAGE_MAX_BYTES,
+        imageTargetBytes: image?.bytes ?? IMAGE_MAX_BYTES,
+      }
     },
 
     async listModels(provider) {
@@ -2482,7 +2487,12 @@ function install(ctx, cfg, logger, modelBridge) {
       return undefined
     },
     imageRequestTarget(_provider, _model, image) {
-      return { width: image?.width ?? 0, height: image?.height ?? 0, maxBytes: image?.bytes ?? 0 }
+      return {
+        width: image?.width ?? 0,
+        height: image?.height ?? 0,
+        maxImageBytes: image?.bytes ?? IMAGE_MAX_BYTES,
+        imageTargetBytes: image?.bytes ?? IMAGE_MAX_BYTES,
+      }
     },
     async listModels(provider) {
       if (!hasTraeAccount()) return []
@@ -2569,7 +2579,11 @@ function install(ctx, cfg, logger, modelBridge) {
       return urls
     }
     const limits = attachments.imageLimits || {}
-    const target = { width: IMAGE_MAX_DIMENSION, height: IMAGE_MAX_DIMENSION, maxBytes: IMAGE_MAX_BYTES }
+    // DSH 的 ImageRequestTarget 字段是 width/height/maxImageBytes/imageTargetBytes
+    // （@deepseek-ai/dsh-attachment/src/types.ts）。以前写成 maxBytes，
+    // readImageRequest 的 validateTarget 拿到 undefined 直接抛错，图片全变
+    // [image unavailable]（实测 codebuddy 读不到用户截图）。
+    const target = { width: IMAGE_MAX_DIMENSION, height: IMAGE_MAX_DIMENSION, maxImageBytes: IMAGE_MAX_BYTES, imageTargetBytes: IMAGE_MAX_BYTES }
     void limits
     for (const [id, ref] of refs) {
       try {
