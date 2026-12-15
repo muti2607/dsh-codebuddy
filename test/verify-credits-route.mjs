@@ -6,6 +6,7 @@
  * 也就是单元测试碰不到的部分。
  */
 import http from 'node:http'
+import net from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -232,6 +233,36 @@ const check = (name, ok, detail) => { results.push({ name, ok: !!ok, detail }); 
   const r = await call('/api/cb/credits')
   check('空账号池 ok=false', r.body.ok === false)
   check('空账号池有提示', String(r.body.error || '').length > 0)
+}
+
+// 9) 取消 TRAE 登录：DELETE 之后回调服务器要关掉、端口要释放
+//
+// 真事故（自测发现）：客户端「取消」只 setLogin(null)，host 侧会话还在，
+// TRAE 的本地回调服务器会一直占着端口直到 10 分钟超时。
+{
+  const r = await call('/api/cb/login?provider=trae', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  const loginUrl = r.body && r.body.loginUrl
+  const accountId = r.body && r.body.accountId
+  check('TRAE 起登录成功', !!(loginUrl && accountId), JSON.stringify(r.body).slice(0, 120))
+  if (loginUrl) {
+    const cb = new URL(new URL(loginUrl).searchParams.get('auth_callback_url'))
+    check('回调地址是 127.0.0.1', cb.hostname === '127.0.0.1', cb.href)
+    const before = await new Promise((resolve) => {
+      const sock = net.connect({ host: cb.hostname, port: Number(cb.port) })
+      sock.once('connect', () => { sock.destroy(); resolve(true) })
+      sock.once('error', () => resolve(false))
+    })
+    check('登录期间回调端口在监听', before === true)
+    const d = await call('/api/cb/login?accountId=' + encodeURIComponent(accountId), { method: 'DELETE' })
+    check('DELETE 取消返回 ok', d.body && d.body.ok === true, JSON.stringify(d.body))
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const after = await new Promise((resolve) => {
+      const sock = net.connect({ host: cb.hostname, port: Number(cb.port) })
+      sock.once('connect', () => { sock.destroy(); resolve(true) })
+      sock.once('error', () => resolve(false))
+    })
+    check('取消后回调端口已释放', after === false)
+  }
 }
 
 server.close()

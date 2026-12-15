@@ -17,6 +17,10 @@ const checks = {
   '提供停用与删除': src.includes("'setEnabled'") && src.includes("'delete'"),
   '有等待授权文案': src.includes('waiting'),
   '清理轮询定时器': src.includes('clearInterval'),
+  // 取消登录必须通知 host：只 setLogin(null) 会让 TRAE 的回调服务器
+  // 一直占着端口直到 10 分钟超时（自测发现的真实 bug）。
+  '取消登录会调 DELETE': /cancelLogin[\s\S]{0,400}method:\s*'DELETE'/.test(src),
+  '取消按钮调 cancelLogin': /cancelLogin\(login\.accountId\)/.test(src),
   // ── 积分 ──
   '积分查询走 /credits': src.includes("api('/credits'"),
   '领取走 /credits/claim': src.includes("api('/credits/claim'"),

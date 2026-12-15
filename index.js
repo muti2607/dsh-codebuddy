@@ -1275,6 +1275,17 @@ function installLoginRoutes(ctx, cfg, logger, modelBridge) {
             if (!rec) return json(200, { ok: false, status: 'unknown', error: '登录会话不存在或已过期，请重新发起登录' })
             return json(200, { ok: true, ...publicView(rec) })
           }
+          // 取消登录：前端原来只 setLogin(null)，host 侧会话还在——
+          // TRAE 的回调服务器会一直占着端口直到 10 分钟超时。
+          if (request.method === 'DELETE') {
+            const id = url.searchParams.get('accountId') || ''
+            const rec = logins.get(id)
+            if (!rec) return json(200, { ok: false, error: '登录会话不存在或已过期' })
+            try { rec.controller?.abort() } catch { /* ignore */ }
+            try { rec.traeLogin?.close?.() } catch { /* ignore */ }
+            logins.delete(id)
+            return json(200, { ok: true })
+          }
           if (request.method === 'POST') {
             const productKey = (url.searchParams.get('provider') || 'buddy').trim()
             const product = PRODUCTS[productKey] || PRODUCTS.buddy

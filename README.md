@@ -259,6 +259,28 @@ MIT
 
 ## 更新日志
 
+### 1.8.10
+
+**自测发现并修掉的两个 TRAE 相关问题。**
+
+1. **取消登录不关 host 会话。** 客户端「取消」原来只 `setLogin(null)` 关掉前端
+   等待面板，host 侧的登录会话还在——TRAE 的本地回调服务器会一直占着
+   端口（默认 18080）直到 10 分钟超时。现在点取消/重试都会 `DELETE /api/cb/login`
+   让 host 关掉会话与回调服务器。
+
+2. **`PRODUCTS.trae` 缺 OAuth 字段。** 登录路由从 `PRODUCTS` 取产品信息，
+   而那里只放了积分需要的字段（endpoint / apiDomain / productCode…），
+   少了 `consoleHost`、`clientId`、`ideVersion` —— 生成出来的授权页 URL 变成
+   `undefined/authorization?...`。`startTraeLogin` 现在以完整 TRAE 配置为底
+   合并调用方传入的字段。
+
+自测还确认了：真实 TRAE 签到端点可达、请求头被接受（假 token 返回的是
+鉴权失败而不是 404）；登录 URL、回调地址、machine_id/device_id 都正确。
+
+测试补了：`verify-credits-route` 新增「起 TRAE 登录 → 回调端口在监听 →
+DELETE → 端口已释放」；`verify-client` 新增两条取消登录的静态断言。
+两条都反向验证过。
+
 ### 1.8.9
 
 **新增 TRAE（字节）账号登录 + 每日自动领取积分 + 领取后立刻刷新余额。**

@@ -506,7 +506,10 @@ async function listenWithFallback(server, preferred) {
  * 起 TRAE 登录：返回 { loginUrl, result, close }。
  * result 解析为 { credential, credentialJson, expiresAt, refreshable, userId, nickname }。
  */
-export async function startTraeLogin({ callbackPort = TRAE_CALLBACK_PORT, product = TRAE, fetcher = fetch } = {}) {
+export async function startTraeLogin({ callbackPort = TRAE_CALLBACK_PORT, product, fetcher = fetch } = {}) {
+  // 允许调用方只传「元信息子集」（例如 PRODUCTS.trae 只有积分字段）——
+  // 这里以 TRAE 为底补齐 consoleHost / clientId / ideVersion 等 OAuth 必需项。
+  const activeProduct = { ...TRAE, ...(product || {}) }
   const machineId = crypto.randomBytes(16).toString('hex')
   const deviceId = crypto.randomBytes(16).toString('hex')
   const server = createServer()
@@ -527,7 +530,7 @@ export async function startTraeLogin({ callbackPort = TRAE_CALLBACK_PORT, produc
         reject(new Error(`TRAE 登录回调无效：${parsed.reason}`))
         return
       }
-      exchangeCallback(parsed.info, { machineId, deviceId }, product, fetcher).then((credential) => {
+      exchangeCallback(parsed.info, { machineId, deviceId }, activeProduct, fetcher).then((credential) => {
         clearTimeout(timer)
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
         res.end(`TRAE 登录成功：${credential.nickname || credential.uid}。可以关闭此页面返回面板。`)
@@ -558,7 +561,7 @@ export async function startTraeLogin({ callbackPort = TRAE_CALLBACK_PORT, produc
     clearTimeout(timer)
     throw new Error(`TRAE 回调端口无法监听（${error && error.message || error}）；端口可能已被其它程序占用。`)
   }
-  loginUrl = buildLoginUrl(product, machineId, deviceId, `http://127.0.0.1:${actualPort}/authorize`)
+  loginUrl = buildLoginUrl(activeProduct, machineId, deviceId, `http://127.0.0.1:${actualPort}/authorize`)
   return {
     loginUrl,
     result,

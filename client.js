@@ -251,6 +251,16 @@ window.__ModuleLoader__.load({
       body: JSON.stringify(body || {}),
     })
 
+    /**
+     * 取消登录：除了关掉前端的等待面板，**必须通知 host 关闭会话**。
+     * 只 setLogin(null) 的话 host 侧会话还在——TRAE 的本地回调服务器
+     * 会一直占着端口（默认 18080）直到 10 分钟超时。
+     */
+    const cancelLogin = (accountId) => {
+      if (!accountId) return Promise.resolve()
+      return api('/login?accountId=' + encodeURIComponent(accountId), { method: 'DELETE' }).catch(() => {})
+    }
+
     const fmtTime = (ms) => {
       if (!ms) return ''
       try {
@@ -680,7 +690,10 @@ window.__ModuleLoader__.load({
                 h('a', { className: 'cb_link', href: login.loginUrl, target: '_blank', rel: 'noreferrer noopener' },
                   t('openManual'))),
               h('div', { className: 'cb_actions' },
-                h('button', { className: 'cb_btn ghost', onClick: () => setLogin(null) }, t('cancel')))))
+                h('button', {
+                  className: 'cb_btn ghost',
+                  onClick: () => { cancelLogin(login.accountId); setLogin(null) },
+                }, t('cancel')))))
           : null,
 
         // ── 登录失败 ──
@@ -696,9 +709,12 @@ window.__ModuleLoader__.load({
             h('div', { className: 'cb_actions' },
               h('button', {
                 className: 'cb_btn primary',
-                onClick: () => { setLogin(null); startLogin(login.provider || 'buddy') },
+                onClick: () => { cancelLogin(login.accountId); setLogin(null); startLogin(login.provider || 'buddy') },
               }, t('retry')),
-              h('button', { className: 'cb_btn ghost', onClick: () => setLogin(null) }, t('cancel'))))
+              h('button', {
+                className: 'cb_btn ghost',
+                onClick: () => { cancelLogin(login.accountId); setLogin(null) },
+              }, t('cancel'))))
           : null,
 
         // ── 积分分节 ──
