@@ -38,7 +38,23 @@ import {
   readLocalVersion,
 } from './src/updater.js'
 import { PRODUCTS, beginBuddyLogin, completeBuddyLogin, openBrowser } from './src/buddy-login.js'
-import { startTraeLogin } from './src/trae.js'
+import {
+  startTraeLogin,
+  refreshTraeCredential,
+  credentialExpiresAtMs as traeCredentialExpiresAtMs,
+  isRefreshable as isTraeRefreshable,
+} from './src/trae.js'
+import {
+  TRAE_PROVIDER,
+  TRAE_DISPLAY_NAME,
+  TRAE_FALLBACK_MODELS,
+  TRAE_AGENT_HOST,
+  TRAE_CHAT_PATH,
+  fetchTraeModels,
+  traeHeaders,
+  buildTraeBody,
+  consumeTraeSse,
+} from './src/trae-adapter.js'
 import { fetchCreditOverview, claimDailyCredit } from './src/credits.js'
 // dsh-pet 余额查询兼容层：把 codebuddy 的积分接进它的桌宠气泡。
 // 没装 dsh-pet 时整条路径静默跳过（registerPetBalance 返回 null）。
@@ -2269,6 +2285,237 @@ function install(ctx, cfg, logger, modelBridge) {
     },
   }
 
+  // ══════════════ TRAE（字节）模型渠道 ══════════════
+  //
+  // 与 CodeBuddy 完全是两套协议、两套模型目录、两套凭据，所以单独注册一个
+  // provider（trae）。模型选择器里是独立的「TRAE (字节免费)」分组，和腾讯那组
+  // 互不混淆——两者的模型集合不同（TRAE 有 glm-5.4 / Doubao-Seed / kimi-k3 …）。
+  const TRAE_PREF_PREFIX = 'trae:'
+  const traeState = {
+    credential: null,
+    credentialRef: '',
+    credentialExpiresAt: 0,
+    refreshing: null,
+    catalogue: null,
+    catalogueAt: 0,
+    meta: new Map(),
+  }
+
+  function readTraeAccountRefs() {
+    try {
+      return readAccounts(stateHome())
+        .filter((a) => a && a.provider === 'trae' && a.enabled !== false && a.credentialRef)
+        .map((a) => String(a.credentialRef))
+    } catch { return [] }
+  }
+  function hasTraeAccount() { return readTraeAccountRefs().length > 0 }
+  function traeAccountOfRef(ref) {
+    try { return readAccounts(stateHome()).find((a) => a.credentialRef === ref) || null } catch { return null }
+  }
+  function traeMetaFor(model) {
+    return traeState.meta.get(model) || TRAE_FALLBACK_MODELS.find((m) => m.id === model) || null
+  }
+
+  async function loadTraeCredential(ref) {
+    try {
+      const resolved = await readCredValue(ref)
+      if (!resolved || typeof resolved.value !== 'string') return null
+      const cred = JSON.parse(resolved.value)
+      return cred && typeof cred.access_token === 'string' ? cred : null
+    } catch { return null }
+  }
+
+  async function ensureTraeCredential(forceRefresh = false) {
+    const refs = readTraeAccountRefs()
+    const ref = refs[0] || ''
+    if (!ref) return null
+    if (traeState.credential && traeState.credentialRef === ref && !forceRefresh
+      && traeState.credentialExpiresAt > Date.now() + 30_000) {
+      return traeState.credential
+    }
+    if (traeState.refreshing) return traeState.refreshing
+    traeState.refreshing = (async () => {
+      let credential = await loadTraeCredential(ref)
+      if (credential) {
+        const expAt = traeCredentialExpiresAtMs(credential) ?? 0
+        if ((forceRefresh || (expAt > 0 && Date.now() >= expAt - 30_000)) && isTraeRefreshable(credential)) {
+          try {
+            const next = await refreshTraeCredential(credential)
+            await writeCredValue(ref, JSON.stringify(next))
+            const account = traeAccountOfRef(ref)
+            if (account && next.expires_at) {
+              try { updateAccount(stateHome(), account.id, { expiresAt: Number(next.expires_at) || 0 }) } catch { /* ignore */ }
+            }
+            credential = next
+          } catch (error) {
+            logger.warn?.(`[codebuddy] TRAE 凭据续期失败：${String((error && error.message) || error)}`)
+          }
+        }
+      }
+      traeState.credential = credential
+      traeState.credentialRef = ref
+      traeState.credentialExpiresAt = credential ? (traeCredentialExpiresAtMs(credential) ?? 0) : 0
+      return credential
+    })().finally(() => { traeState.refreshing = null })
+    return traeState.refreshing
+  }
+
+  async function ensureTraeCatalogue(force = false) {
+    const now = Date.now()
+    if (!force && traeState.catalogue && now - traeState.catalogueAt < 10 * 60_000) {
+      return traeState.catalogue
+    }
+    const credential = await ensureTraeCredential()
+    let remote = null
+    if (credential) {
+      try { remote = await fetchTraeModels(credential) } catch { remote = null }
+    }
+    const list = Array.isArray(remote) && remote.length > 0 ? remote : TRAE_FALLBACK_MODELS
+    traeState.meta = new Map(list.map((m) => [m.id, m]))
+    traeState.catalogue = list
+    traeState.catalogueAt = now
+    return list
+  }
+
+  function formatTraeCredits(rate) {
+    if (rate === undefined || rate === null || rate === '') return ''
+    if (Number(rate) === 0) return '免费'
+    return '×' + rate
+  }
+
+  function traeDisplayName(meta) {
+    if (!meta) return ''
+    const credits = formatTraeCredits(meta.credits)
+    return credits ? `${meta.name}  ${credits}` : meta.name
+  }
+
+  // 流式对话：走 agent 端点，消费 SOLO 自定义 SSE。
+  async function* traeStreamCall(options) {
+    const MAX_RETRIES = 2
+    const baseMessages = Array.isArray(options && options.messages) ? options.messages : []
+    let retries = 0
+    let sawText = false
+    let sawTool = false
+    for (;;) {
+      let credential = null
+      try {
+        credential = await ensureTraeCredential()
+        if (!credential || !credential.access_token) {
+          throw new Error('trae: 没有可用 TRAE 凭据，请先在设置页登录 TRAE 账号')
+        }
+        const meta = traeMetaFor(options.model)
+        const imageUrls = await resolveImageUrls(baseMessages, options.signal)
+        const body = buildTraeBody(options, meta, imageUrls)
+        const bodyJson = JSON.stringify(body)
+        const send = () => fetch(`${TRAE_AGENT_HOST}${TRAE_CHAT_PATH}`, {
+          method: 'POST',
+          headers: traeHeaders(credential, true),
+          body: bodyJson,
+          signal: options.signal,
+        })
+        let response = await send()
+        if (!response.ok) {
+          const text = await response.text().catch(() => '')
+          if (response.status === 401 || response.status === 403) {
+            const fresh = await ensureTraeCredential(true)
+            if (fresh && fresh.access_token && fresh.access_token !== credential.access_token) {
+              credential = fresh
+              response = await send()
+              if (!response.ok) {
+                const t2 = await response.text().catch(() => '')
+                throw new Error(`trae: HTTP ${response.status} ${t2.slice(0, 200)}`)
+              }
+            } else {
+              throw new Error(`trae: HTTP ${response.status} ${text.slice(0, 200)}`)
+            }
+          } else {
+            throw new Error(`trae: HTTP ${response.status} ${text.slice(0, 200)}`)
+          }
+        }
+        for await (const chunk of consumeTraeSse(response, options, 0)) {
+          if (chunk.type === 'block-start' && chunk.blockType === 'tool-call') sawTool = true
+          else if (chunk.type === 'tool-call-delta') sawTool = true
+          else if (chunk.type === 'text-delta') sawText = true
+          yield chunk
+        }
+        return
+      } catch (error) {
+        if (options.signal && options.signal.aborted) throw error
+        const interrupted = !!error && (error.traeInterrupted === true || isConnectionDeath(error))
+        if (!interrupted) throw error
+        if (!sawText && !sawTool && retries < MAX_RETRIES) {
+          retries++
+          logger.warn?.(`[codebuddy] TRAE 输出前断流（${String((error && error.message) || error)}），整轮重发第 ${retries}/${MAX_RETRIES} 次`)
+          await new Promise((resolve) => setTimeout(resolve, 500 * retries))
+          if (options.signal && options.signal.aborted) throw error
+          continue
+        }
+        const phase = sawTool ? '工具调用已下发后' : sawText ? '回答中途' : '还没开始回答时'
+        throw new Error(`trae: 上游在${phase}断开连接（${String((error && error.message) || error).slice(0, 160)}），已自动重试 ${retries} 次仍未恢复。请重发这条消息。`)
+      }
+    }
+  }
+
+  const traeAdapter = {
+    providerInfo(provider) {
+      return { id: provider || TRAE_PROVIDER, name: TRAE_DISPLAY_NAME }
+    },
+    providerRetryPolicy() {
+      return adapter.providerRetryPolicy()
+    },
+    imageRequestPricing() {
+      return undefined
+    },
+    imageRequestTarget(_provider, _model, image) {
+      return { width: image?.width ?? 0, height: image?.height ?? 0, maxBytes: image?.bytes ?? 0 }
+    },
+    async listModels(provider) {
+      if (!hasTraeAccount()) return []
+      const list = await ensureTraeCatalogue()
+      const prefs = readModelPrefs(accountHome())
+      const disabled = new Set(prefs.disabled || [])
+      const pid = provider || TRAE_PROVIDER
+      return list
+        .filter((m) => !disabled.has(TRAE_PREF_PREFIX + m.id))
+        .map((m) => ({
+          provider: pid,
+          id: m.id,
+          name: traeDisplayName(m),
+          inputModalities: m.multimodal ? MODALITIES : ['text'],
+        }))
+    },
+    async resolveModel(provider, model) {
+      const meta = traeMetaFor(model)
+      const out = {
+        provider: provider || TRAE_PROVIDER,
+        id: model,
+        name: meta ? traeDisplayName(meta) : model,
+        inputModalities: meta && meta.multimodal ? MODALITIES : ['text'],
+      }
+      if (meta) {
+        const ctxWin = meta.maxMode && meta.maxContextWindow ? meta.maxContextWindow : meta.contextWindow
+        if (ctxWin) out.context = { contextWindow: ctxWin }
+        if (meta.maxOutputTokens) out.defaultMaxTokens = meta.maxOutputTokens
+        if (Array.isArray(meta.reasoningEfforts) && meta.reasoningEfforts.length > 0) {
+          out.reasoning = {
+            efforts: meta.reasoningEfforts.map((id) => ({ id, name: id })),
+            defaultEffort: meta.defaultReasoningEffort && meta.reasoningEfforts.includes(meta.defaultReasoningEffort)
+              ? meta.defaultReasoningEffort
+              : meta.reasoningEfforts[meta.reasoningEfforts.length - 1],
+          }
+        }
+      }
+      return out
+    },
+    async prepareCall(provider, model, signal) {
+      const resolved = await this.resolveModel(provider, model, signal)
+      return { model: resolved, stream: (options) => traeStreamCall(options) }
+    },
+    async *stream(options) {
+      yield* traeStreamCall(options)
+    },
+  }
+
   /**
    * 把消息里的图片附件读成 data URL（attachmentId → `data:<type>;base64,...`）。
    *
@@ -2800,7 +3047,7 @@ function install(ctx, cfg, logger, modelBridge) {
       const usable = autoFilterModels
         ? filterDeadModels(models, health(), Date.now(), MODEL_PROBE_TTL_MS).models
         : models
-      return usable.map((m) => ({
+      const rows = usable.map((m) => ({
         id: m.id,
         name: m.name,
         enabled: m.enabled !== false,
@@ -2808,7 +3055,28 @@ function install(ctx, cfg, logger, modelBridge) {
         legacy: m.legacy === true,
         // 积分倍率（如 ×0.29）。空串表示上游没给，界面上不显示。
         credits: formatCredits(m.id, m.credits),
+        provider: PROVIDER,
       }))
+      // TRAE 有自己的一套模型目录（与腾讯那组完全不同）。设置页要能分别
+      // 开关，所以这里把两组拼在一起，用 provider 字段区分；id 加
+      // `trae:` 前缀避免和腾讯同 id 的模型（如 glm-5.3）冲突。
+      if (hasTraeAccount()) {
+        try {
+          const traeCatalogue = await ensureTraeCatalogue()
+          const disabled = new Set(prefs.disabled || [])
+          for (const m of traeCatalogue) {
+            rows.push({
+              id: TRAE_PREF_PREFIX + m.id,
+              name: m.name,
+              enabled: !disabled.has(TRAE_PREF_PREFIX + m.id),
+              legacy: false,
+              credits: formatTraeCredits(m.credits),
+              provider: TRAE_PROVIDER,
+            })
+          }
+        } catch { /* TRAE 目录失败不影响腾讯模型列表 */ }
+      }
+      return rows
     }
     // 被自动隐藏的模型（设置页可以据此提示「已隐藏 N 个不可用模型」）
     modelBridge.listDead = async () => {
@@ -2836,6 +3104,18 @@ function install(ctx, cfg, logger, modelBridge) {
   ctx.llm.registerConfigurableProviders?.([
     { provider: PROVIDER, displayName: DISPLAY_NAME, settingsNs: PROVIDER, settingsPath: [] },
   ])
+
+  // TRAE 模型渠道：独立 provider、独立模型目录。注册失败不能连累主渠道。
+  let traeRegistration = null
+  try {
+    traeRegistration = ctx.llm.registerAdapter([TRAE_PROVIDER], traeAdapter)
+    ctx.llm.registerConfigurableProviders?.([
+      { provider: TRAE_PROVIDER, displayName: TRAE_DISPLAY_NAME, settingsNs: TRAE_PROVIDER, settingsPath: [] },
+    ])
+    logger.info?.(`[codebuddy] 已注册 TRAE 渠道 ${TRAE_PROVIDER}（${TRAE_FALLBACK_MODELS.length} 个兜底模型，使用 TRAE 账号）`)
+  } catch (error) {
+    logger.warn?.(`[codebuddy] TRAE 渠道注册失败（provider 名可能已被其它插件占用），已跳过：${String((error && error.message) || error)}`)
+  }
 
   // 额外别名（可选）：让 `buddy/glm-5.3` 这类 id 也能解析。
   // 逐个独立 try/catch —— 名字被别的插件占用时只跳过该别名。
@@ -3015,5 +3295,6 @@ function install(ctx, cfg, logger, modelBridge) {
     for (const r of aliasRegistrations) {
       try { if (r && typeof r.dispose === 'function') r.dispose() } catch { /* ignore */ }
     }
+    try { if (traeRegistration && typeof traeRegistration.dispose === 'function') traeRegistration.dispose() } catch { /* ignore */ }
   }
 }

@@ -30,7 +30,12 @@ function makeCtx() {
   const fake = {
     logger: { info: () => {}, warn: () => {} },
     llm: {
-      registerAdapter(providers, adapter) { fake.adapter = adapter; return { dispose() {} } },
+      registerAdapter(providers, adapter) {
+        // 现在还会注册 TRAE 渠道；这个测试桩只关心主渠道 codebuddy，
+        // 不能被子渠道覆盖（否则 adaper.stream 会走到 trae 上）。
+        if (providers.includes('codebuddy')) fake.adapter = adapter
+        return { dispose() {} }
+      },
       registerConfigurableProviders() {},
     },
     credentials: {

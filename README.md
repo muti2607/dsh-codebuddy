@@ -259,6 +259,39 @@ MIT
 
 ## 更新日志
 
+### 1.8.11
+
+**补上 TRAE 的模型：独立 provider、独立模型目录，不再和 WorkBuddy/CodeBuddy 混在一起。**
+
+上一版只接了 TRAE 的**账号登录和积分**，没接模型——模型选择器里只有
+CodeBuddy (腾讯免费) 那一组腾讯的模型，TRAE 账号点了也选不到它自己的模型。
+这一版把 TRAE 模型接进来：
+
+- 新增 `src/trae-adapter.js`，按 SOLO 协议走
+  `POST https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`，
+  处理自定义 SSE 事件 `output` / `token_usage` / `done` / `error`。
+- 模型目录来自 `POST .../api/ide/v1/batch_get_detail_param`，实测这个账号能列出
+  **40 个** TRAE 模型（glm-5.4 / glm-5.3 / DeepSeek-V4.1-Flash / Doubao-Seed-2.1-Pro /
+  kimi-k3.1-pro / Qwen3.8-Max …），按通道优先级去重、过滤隐藏与停用项。
+- 注册成**独立的 `trae` provider**，模型选择器里是单独的「TRAE (字节免费)」
+  分组，和「CodeBuddy (腾讯免费)」互不混淆。
+- 设置页模型清单也按 provider 分组显示（CodeBuddy / WorkBuddy 一组、TRAE 一组），
+  开关分别生效；TRAE 的模型偏好用 `trae:<id>` 前缀存，避免和腾讯同 id 的模型
+  （如 `glm-5.3`）互相影响。
+- 模型名带积分倍率（×0.78 这种），上下文窗口按 Max 模式取 1M。
+- TRAE 的请求体要求 `messages[].content` 必须是对象数组（实测发字符串会被上游
+  4001 拒绝），已做转换；工具调用的 `function` 也转成 `function_call`。
+- 流式断连会整轮重试 2 次，失败文案带重试次数和阶段。
+
+新增测试（verify-trae 扩充）：模型目录解析与通道去重、请求体格式（content 数组 /
+function_call / 工具参数序列化）、SOLO SSE 解析（文本/思考/usage/finish/error）、
+请求头（Cloud-IDE-JWT + 设备指纹）、独立 provider 注册与设置页分组、停用偏好前缀。
+全部离线可跑。
+
+> 实测记录：模型目录能正常列出 40 个模型，聊天请求格式已被上游接受；当前这个
+> TRAE 账号在测试时所有模型都返回 4011「requests have exceeded the rate limit」，
+> 属于账号级限流/额度问题，不是请求格式问题。等限流恢复即可用。
+
 ### 1.8.10
 
 **自测发现并修掉的两个 TRAE 相关问题。**

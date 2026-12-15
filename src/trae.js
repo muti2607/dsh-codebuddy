@@ -483,6 +483,46 @@ async function exchangeCallback(callback, session, product, fetcher = fetch) {
   }
 }
 
+/**
+ * 用 refresh_token 续期（ExchangeToken）。返回新的凭据对象，保留原来的
+ * uid / machine_id / device_id 等身份字段（设备身份必须稳定）。
+ */
+export async function refreshTraeCredential(credential, fetcher = fetch) {
+  if (!credential || !credential.refresh_token) {
+    throw new Error('TRAE 凭据没有 refresh_token，请重新登录 TRAE')
+  }
+  const response = await fetcher(`${TRAE.oauthHost}${TRAE_EXCHANGE_PATH}`, {
+    method: 'POST',
+    headers: oauthHeaders(TRAE),
+    body: JSON.stringify({
+      ClientID: TRAE.clientId,
+      RefreshToken: credential.refresh_token,
+      ClientSecret: '-',
+      UserID: '',
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  })
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    throw new Error(`TRAE ExchangeToken 失败（HTTP ${response.status}）：${text.slice(0, 200)}`)
+  }
+  const parsed = parseExchangeResponse(await response.json())
+  if (!parsed || !parsed.accessToken) throw new Error('TRAE ExchangeToken 响应缺少 Token')
+  const exp = parsed.tokenExpireAt > 1e12
+    ? String(parsed.tokenExpireAt)
+    : parsed.tokenExpireAt > 0
+      ? String(parsed.tokenExpireAt * 1000)
+      : parsed.tokenExpireDuration > 0
+        ? String(Date.now() + parsed.tokenExpireDuration * 1000)
+        : (() => { const ms = jwtExpiresAtMs(parsed.accessToken); return ms === undefined ? '' : String(ms) })()
+  return {
+    ...credential,
+    access_token: parsed.accessToken,
+    refresh_token: parsed.refreshToken || credential.refresh_token,
+    expires_at: exp,
+  }
+}
+
 function listen(server, port) {
   return new Promise((resolve, reject) => {
     const onError = (error) => reject(error)

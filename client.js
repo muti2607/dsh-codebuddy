@@ -125,6 +125,8 @@ window.__ModuleLoader__.load({
         modelCreditsHint: '积分倍率：该模型每单位 token 消耗的积分倍数，越小越省。数字来自腾讯模型目录',
         modelsAllDisabled: '所有模型都已停用，模型选择器里将看不到这个分组；点「全部启用」可恢复。',
         modelsNote: '改动立即生效。模型选择器如果还显示旧列表，关掉重开一次即可。',
+        modelsGroupCodebuddy: 'CodeBuddy / WorkBuddy（腾讯）',
+        modelsGroupTrae: 'TRAE（字节）',
       },
       en: {
         nav: 'CodeBuddy accounts',
@@ -224,6 +226,8 @@ window.__ModuleLoader__.load({
         modelCreditsHint: 'Credit multiplier: how many credits this model spends per token. Lower is cheaper. Value comes from Tencent\'s model catalogue',
         modelsAllDisabled: 'All models are disabled, so this group disappears from the picker. Use "Enable all" to restore.',
         modelsNote: 'Changes take effect immediately. If the picker still shows the old list, reopen it.',
+        modelsGroupCodebuddy: 'CodeBuddy / WorkBuddy (Tencent)',
+        modelsGroupTrae: 'TRAE (ByteDance)',
       },
     }
 
@@ -379,6 +383,8 @@ window.__ModuleLoader__.load({
 @keyframes cb-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 
 /* ── 模型开关 ── */
+.cb_modgroup + .cb_modgroup{margin-top:10px;padding-top:10px;border-top:1px solid color-mix(in srgb,var(--dsw-alias-border-l1) 76%,transparent)}
+.cb_modgrouphead{font-size:11.5px;font-weight:640;color:var(--dsw-alias-label-tertiary);margin:2px 2px 4px;letter-spacing:.02em}
 .cb_modgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(248px,1fr));gap:4px 16px}
 .cb_modrow{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:9px;min-width:0;transition:background .16s ease}
 .cb_modrow:hover{background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 66%,transparent)}
@@ -660,6 +666,19 @@ window.__ModuleLoader__.load({
         return Number.isInteger(v) ? String(v) : v.toFixed(2)
       }
 
+      // 模型按 provider 分组渲染：TRAE 的模型集合与 CodeBuddy/WorkBuddy 不同，
+      // 混在一个网格里用户没法判断哪个模型属于哪个账号。
+      const modelGroups = (() => {
+        const groups = []
+        for (const m of (models && models.models) || []) {
+          const pid = m.provider || 'codebuddy'
+          let group = groups.find((g) => g.provider === pid)
+          if (!group) { group = { provider: pid, items: [] }; groups.push(group) }
+          group.items.push(m)
+        }
+        return groups
+      })()
+
       return h('div', { className: 'cb_root' },
         h('style', null, CSS),
 
@@ -886,25 +905,33 @@ window.__ModuleLoader__.load({
               h('div', { className: 'cb_empty' },
                 h('b', null, modelsErr ? t('modelsFailed') : t('creditsLoading'))))
             : h('div', { className: 'cb_card panel' },
-              h('div', { className: 'cb_modgrid' }, models.models.map((m) => h('div', {
-                key: m.id,
-                className: 'cb_modrow' + (m.enabled ? '' : ' off'),
+              modelGroups.map((group) => h('div', {
+                key: 'g-' + group.provider,
+                className: 'cb_modgroup',
               },
-                h('span', { className: 'cb_modname', title: m.id }, m.name,
-                  // 远端目录已撤、但接口仍认的模型：标出来，免得以为界面错乱
-                  m.legacy ? h('span', { className: 'cb_modlegacy', title: t('modelLegacyHint') },
-                    t('modelLegacy')) : null),
-                // 积分倍率：挑模型时最该看到的信息。空串表示上游没给这个模型的倍率，
-                // 宁可不显示，也不写个 0 或「免费」——那会让人误以为不扣积分。
-                m.credits ? h('span', {
-                  className: 'cb_modcredits' + (/^浮动$/.test(m.credits) ? ' float' : ''),
-                  title: t('modelCreditsHint'),
-                }, m.credits) : null,
-                h('button', {
-                  className: 'cb_mini' + (m.enabled ? '' : ' muted'),
-                  disabled: modelsBusy,
-                  onClick: () => toggleModel(m),
-                }, m.enabled ? t('modelDisable') : t('modelEnable'))))),
+                modelGroups.length > 1
+                  ? h('div', { className: 'cb_modgrouphead' },
+                    t(group.provider === 'trae' ? 'modelsGroupTrae' : 'modelsGroupCodebuddy'))
+                  : null,
+                h('div', { className: 'cb_modgrid' }, group.items.map((m) => h('div', {
+                  key: m.id,
+                  className: 'cb_modrow' + (m.enabled ? '' : ' off'),
+                },
+                  h('span', { className: 'cb_modname', title: m.id }, m.name,
+                    // 远端目录已撤、但接口仍认的模型：标出来，免得以为界面错乱
+                    m.legacy ? h('span', { className: 'cb_modlegacy', title: t('modelLegacyHint') },
+                      t('modelLegacy')) : null),
+                  // 积分倍率：挑模型时最该看到的信息。空串表示上游没给这个模型的倍率，
+                  // 宁可不显示，也不写个 0 或「免费」——那会让人误以为不扣积分。
+                  m.credits ? h('span', {
+                    className: 'cb_modcredits' + (/^浮动$/.test(m.credits) ? ' float' : ''),
+                    title: t('modelCreditsHint'),
+                  }, m.credits) : null,
+                  h('button', {
+                    className: 'cb_mini' + (m.enabled ? '' : ' muted'),
+                    disabled: modelsBusy,
+                    onClick: () => toggleModel(m),
+                  }, m.enabled ? t('modelDisable') : t('modelEnable'))))))),
               h('div', { className: 'cb_note' }, t('modelsNote')))),
 
         // ── 插件分节 ──

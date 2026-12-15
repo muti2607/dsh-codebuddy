@@ -21,6 +21,9 @@ const checks = {
   // 一直占着端口直到 10 分钟超时（自测发现的真实 bug）。
   '取消登录会调 DELETE': /cancelLogin[\s\S]{0,400}method:\s*'DELETE'/.test(src),
   '取消按钮调 cancelLogin': /cancelLogin\(login\.accountId\)/.test(src),
+  // 模型必须按 provider 分组：TRAE 的模型集合与 CodeBuddy/WorkBuddy 完全不同。
+  '模型按 provider 分组': src.includes('cb_modgrouphead') && src.includes("m.provider || 'codebuddy'"),
+  'TRAE 分组有独立标题': src.includes('modelsGroupTrae'),
   // ── 积分 ──
   '积分查询走 /credits': src.includes("api('/credits'"),
   '领取走 /credits/claim': src.includes("api('/credits/claim'"),
