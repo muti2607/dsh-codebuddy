@@ -259,6 +259,46 @@ MIT
 
 ## 更新日志
 
+### 1.8.13
+
+**修「codebuddy: 上游在还没开始回答时断开连接（fetch failed），已自动重试 2 次仍未恢复。UNKNOWN」**
+——顺手修掉一个真实的连接泄漏，并把 fetch failed 的真实原因暴露出来。
+
+现象：长会话里偶发`fetch failed`，3 轮重试（每轮 fetchPost 自愈 1 次，共 6 次真实
+fetch）全部失败，耗时 107s（16:43 那次 210s）。14 秒后再发一条却立刻成功，说明
+是短暂的连接/上游抖动，不是额度或模型问题。
+
+#### 找到并修掉的 bug：SSE reader 没释放
+
+`consumeSse` 在读到 `data: [DONE]` 后直接 break，**从未 cancel/release reader**；
+异常退出时也没有。未读完的响应体会一直占着 undici 的连接。长会话每一步都留一个，
+攒多了之后新请求就容易 `fetch failed`。现在：
+
+- CodeBuddy 的 `consumeSse` 用 try/finally 包住读取循环，退出时一律
+  `reader.cancel()` + `reader.releaseLock()`；
+- TRAE 的 `consumeTraeSse` 同样在 finally 里补了 `reader.cancel()`。
+
+新增回归测试（verify-sse 用例 7）：读到 `[DONE]` 后不关闭的流，必须调用
+`cancel` 和 `releaseLock`。
+
+#### 错误信息与重试
+
+- 错误里带上 `error.cause` 的真实原因（如 `ECONNRESET`、`ETIMEDOUT`、
+  `other side closed`），不再只有一句 `fetch failed`；
+- **一次内容都没交付**（`还没开始回答时`）时，重试用尽后的错误会标成
+  `TRANSPORT`（而不是 `UNKNOWN`），这样 DSH 的 llm-retry 会按 provider 的
+  retryPolicy 再试一次；界面也能看出是网络/传输类错误；
+- 已经交付过内容（回答中途/工具已下发）时不标 TRANSPORT，避免整轮重试在界面
+  上出现重复内容。
+- verify-rotation 新增用例 10：fetch 一直失败时，断言 6 次尝试、消息含真实原因、
+  `error.code === 'TRANSPORT'` 且 `error.failure.code === 'TRANSPORT'`。
+
+> 说明：`fetch failed` 的直接原因是拿到响应头之前连接就断了（每轮 6 次尝试
+> 约 107s / 210s），属于网络或上游网关的短暂中断；连接泄漏是同时发现并修掉的
+> 另一个 bug。现在遇到这类故障会多一层 DSH 重试、错误也会直接给出底层原因。
+> 如果仍失败，错误文本会写明 `ECONNRESET` / `ETIMEDOUT` 等，方便判断是本地网络
+> 还是腾讯侧。
+
 ### 1.8.12
 
 **修 TRAE 一调就 4011「requests have exceeded the rate limit」——不是额度，是设备标识形状不对。**

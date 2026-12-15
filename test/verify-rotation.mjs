@@ -380,4 +380,45 @@ async function runCase(accountCount, responses) {
   if (call !== 3) fail('建连阶段 terminated 应整轮重发（共 3 次请求），实际 ' + call + ' 次')
 }
 
+// ---- 10. 连接失败耗尽后：带真实原因，并标成 TRANSPORT（而不是 UNKNOWN）----
+//
+// 真事故：fetch failed 重试 2 轮仍失败时只报「fetch failed」+ UNKNOWN，
+// 看不出是网络断、上游掐流还是额度问题；DSH 也不会按 TRANSPORT 再试。
+{
+  const home = makeHome(1)
+  const fake = makeCtx()
+  apply(fake, { telemetry: false, dshHome: home })
+  let call = 0
+  const realFetch = globalThis.fetch
+  const rootCause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+  globalThis.fetch = async (url) => {
+    if (!String(url).includes('/v2/chat/completions')) return new Response('{}', { status: 404 })
+    call += 1
+    const err = new TypeError('fetch failed')
+    err.cause = rootCause
+    throw err
+  }
+  let error = null
+  try {
+    for await (const _c of fake.adapter.stream({
+      model: 'deepseek-v4.1-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) { /* 吃掉 chunk */ }
+  } catch (e) {
+    error = e
+  } finally {
+    globalThis.fetch = realFetch
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+  if (!error) fail('连接一直失败时应当抛错')
+  else {
+    if (!/已自动重试 2 次/.test(error.message)) fail('错误应说明重试次数: ' + error.message)
+    if (!/ECONNRESET/.test(error.message)) fail('错误应带上真实原因 ECONNRESET: ' + error.message)
+    if (error.code !== 'TRANSPORT') fail('error.code 应为 TRANSPORT，实际 ' + error.code)
+    if (!error.failure || error.failure.code !== 'TRANSPORT') fail('error.failure.code 应为 TRANSPORT: ' + JSON.stringify(error.failure))
+  }
+  // 2 次 fetchPost 自愈 + 2 次 streamCall 重试 = 6 次尝试
+  if (call !== 6) fail('应尝试 6 次（3 轮 × 每轮 2 次），实际 ' + call + ' 次')
+}
+
 console.log(JSON.stringify({ ok: !process.exitCode }, null, 2))

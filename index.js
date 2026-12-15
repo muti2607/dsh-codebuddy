@@ -2622,9 +2622,36 @@ function install(ctx, cfg, logger, modelBridge) {
     /** 当前这一趟是否「续写轮」——决定是否丢弃工具块。 */
     let inContinuation = false
     let current = options
-    const exhausted = (reason, causeText) => new Error('codebuddy: 上游在' + reason
-      + '断开连接（' + (causeText || 'terminated') + '），已自动重试 '
-      + (retries + continuations) + ' 次仍未恢复。请重发这条消息。')
+    // 把 fetch failed 底下的真实原因（ECONNRESET / ETIMEDOUT / other side closed…）
+    // 也带进错误里：只报一句 fetch failed 没法判断是网络断了还是上游掐的。
+    const causeDetailOf = (err) => {
+      const parts = []
+      let cur = err
+      for (let depth = 0; cur && depth < 5; depth++) {
+        const code = cur.code || cur.errno
+        if (typeof code === 'string' && code && !parts.includes(code)) parts.push(code)
+        const cause = cur.cause
+        if (cause && typeof cause.message === 'string' && cause.message
+          && cause.message !== cur.message && !parts.includes(cause.message)) {
+          parts.push(cause.message.slice(0, 80))
+        }
+        cur = cause
+      }
+      return parts.join(' / ').slice(0, 200)
+    }
+    const exhausted = (reason, causeText, transport = false) => {
+      const message = 'codebuddy: 上游在' + reason
+        + '断开连接（' + (causeText || 'terminated') + '），已自动重试 '
+        + (retries + continuations) + ' 次仍未恢复。请重发这条消息。'
+      const err = new Error(message)
+      if (transport) {
+        // 让 DSH 看到 TRANSPORT 而不是 UNKNOWN：它会按 providerRetryPolicy
+        // 再试一次，也便于界面区分「网络错误」与未知错误。
+        err.code = 'TRANSPORT'
+        err.failure = { message, code: 'TRANSPORT' }
+      }
+      return err
+    }
 
     for (;;) {
       try {
@@ -2687,7 +2714,7 @@ function install(ctx, cfg, logger, modelBridge) {
         // B. 什么都没交付 → 整轮重发完全安全，用户看不见重复。
         if (interrupted && !sawText && !sawTool && retries < MAX_RETRIES) {
           retries++
-          logger.warn?.(`[codebuddy] 输出前断流（${String((error && error.message) || error)}），`
+          logger.warn?.(`[codebuddy] 输出前断流（${String((error && error.message) || error)}${causeDetailOf(error) ? ' / ' + causeDetailOf(error) : ''}），`
             + `整轮重发第 ${retries}/${MAX_RETRIES} 次`)
           await new Promise((resolve) => setTimeout(resolve, 500 * retries))
           if (options && options.signal && options.signal.aborted) throw error
@@ -2698,7 +2725,13 @@ function install(ctx, cfg, logger, modelBridge) {
         // 阶段文案要分开：一次内容都没出来时说「回答中途」会误导人以为
         // 已经生成了一半。原始错误也带上，方便判断是连接被掐还是别的。
         const phase = sawTool ? '工具调用已下发后' : sawText ? '回答中途' : '还没开始回答时'
-        throw exhausted(phase, String((error && error.message) || error).slice(0, 160))
+        // 一次内容都没交付时，DSH 可安全地再重试一次；交付过内容则不能
+        // 让它整轮重来（界面会出现重复内容），只如实报错。
+        const transport = !sawText && !sawTool
+        const detail = causeDetailOf(error)
+        const causeText = String((error && error.message) || error).slice(0, 160)
+          + (detail ? '；原因：' + detail : '')
+        throw exhausted(phase, causeText, transport)
       }
     }
   }
@@ -2875,130 +2908,137 @@ function install(ctx, cfg, logger, modelBridge) {
       return { block, flush }
     }
 
-    for (; !done;) {
-      let result
-      try {
-        result = await reader.read()
-      } catch (error) {
-        // 读流中断（terminated / other side closed）：先闭合已打开的**文本/思考**
-        // 块（内容哪怕是半截也是合法块），否则宿主收到「有 block-start 没有
-        // block-end」的半成品，比报错更糟。
-        // 但**不闭合**未完成的工具块——参数被截断就是坏 JSON，闭合了宿主会
-        // 照着执行坏调用；让这轮直接以错误收场更安全。
-        // 断点信息挂在 error 上，供上层决定是否续写。
-        if (!isConnectionDeath(error)) throw error
-        const tail = closeProse()
-        if (tail) yield tail
-        const err = new Error('codebuddy: 响应流被上游中途断开')
-        err.codebuddyInterrupted = true
-        err.codebuddyPartial = { text: answerText, tools: toolOrder.length }
-        err.cause = error
-        throw err
-      }
-      if (result.done) break
-      buffer += decoder.decode(result.value, { stream: true })
-      let nl
-      while ((nl = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, nl).trim()
-        buffer = buffer.slice(nl + 1)
-        if (!line.startsWith('data:')) continue
-        const payload = line.slice(5).trim()
-        if (payload === '[DONE]') { done = true; break }
-        let data
-        try { data = JSON.parse(payload) } catch { continue }
-
-        // 流内错误帧：HTTP 200 但 body 里带 code/error，必须抛出让上层可见。
-        if (data.choices === undefined && (data.code === 11128 || data.code === '11128')) {
-          throw new Error(`codebuddy: 渠道校验失败 (code=11128) ${String(data.msg || '')}`)
+    try {
+      for (; !done;) {
+        let result
+        try {
+          result = await reader.read()
+        } catch (error) {
+          // 读流中断（terminated / other side closed）：先闭合已打开的**文本/思考**
+          // 块（内容哪怕是半截也是合法块），否则宿主收到「有 block-start 没有
+          // block-end」的半成品，比报错更糟。
+          // 但**不闭合**未完成的工具块——参数被截断就是坏 JSON，闭合了宿主会
+          // 照着执行坏调用；让这轮直接以错误收场更安全。
+          // 断点信息挂在 error 上，供上层决定是否续写。
+          if (!isConnectionDeath(error)) throw error
+          const tail = closeProse()
+          if (tail) yield tail
+          const err = new Error('codebuddy: 响应流被上游中途断开')
+          err.codebuddyInterrupted = true
+          err.codebuddyPartial = { text: answerText, tools: toolOrder.length }
+          err.cause = error
+          throw err
         }
-        // 其余流内业务错误码：如果指向「模型不可用」，同样从列表里摘掉。
-        // （11115 上下文超长、11134 瞬时故障等会被判为非模型问题，不会误删。）
-        if (data.choices === undefined && data.code !== undefined && data.code !== null) {
-          noteModelFailure(options.model, { code: data.code, text: JSON.stringify(data) })
-        }
-        if (data.error) throw new Error(`codebuddy: ${data.error.message || 'unknown error'}`)
-
-        if (data.usage) {
-          const promptTokens = readNumber(data.usage.prompt_tokens)
-          const cached = readNumber(data.usage.prompt_tokens_details?.cached_tokens ?? data.usage.prompt_cache_hit_tokens)
-          const reasoningTokens = readNumber(data.usage.completion_tokens_details?.reasoning_tokens)
-          yield {
-            type: 'usage',
-            usage: {
-              inputTokens: Math.max(0, promptTokens - cached),
-              outputTokens: readNumber(data.usage.completion_tokens),
-              totalTokens: readNumber(data.usage.total_tokens) || promptTokens + readNumber(data.usage.completion_tokens),
-              ...(cached > 0 ? { cacheReadTokens: cached } : {}),
-              ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
-            },
+        if (result.done) break
+        buffer += decoder.decode(result.value, { stream: true })
+        let nl
+        while ((nl = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nl).trim()
+          buffer = buffer.slice(nl + 1)
+          if (!line.startsWith('data:')) continue
+          const payload = line.slice(5).trim()
+          if (payload === '[DONE]') { done = true; break }
+          let data
+          try { data = JSON.parse(payload) } catch { continue }
+  
+          // 流内错误帧：HTTP 200 但 body 里带 code/error，必须抛出让上层可见。
+          if (data.choices === undefined && (data.code === 11128 || data.code === '11128')) {
+            throw new Error(`codebuddy: 渠道校验失败 (code=11128) ${String(data.msg || '')}`)
           }
-          lastUsage = data.usage
-        }
-
-        const choice = Array.isArray(data.choices) ? data.choices[0] : undefined
-        if (choice && typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0) {
-          finishReason = choice.finish_reason
-        }
-        const delta = choice && choice.delta
-        if (!delta) continue
-
-        const reasoning = delta.reasoning_content
-        if (typeof reasoning === 'string' && reasoning.length > 0) {
-          // 重试/续写轮不再重复下发思考块：宿主已经看过上一段的思考，
-          // 再来一遍会让界面出现重复的「思考中」。
-          if (!skipReasoning) {
-            const opened = openProse('reasoning')
-            for (const chunk of opened.flush) yield chunk
-            opened.block.text += reasoning
-            yield { type: 'reasoning-delta', index: opened.block.index, text: reasoning }
+          // 其余流内业务错误码：如果指向「模型不可用」，同样从列表里摘掉。
+          // （11115 上下文超长、11134 瞬时故障等会被判为非模型问题，不会误删。）
+          if (data.choices === undefined && data.code !== undefined && data.code !== null) {
+            noteModelFailure(options.model, { code: data.code, text: JSON.stringify(data) })
           }
-        }
-
-        const content = delta.content
-        if (typeof content === 'string' && content.length > 0) {
-          const opened = openProse('text')
-          for (const chunk of opened.flush) yield chunk
-          opened.block.text += content
-          answerText += content
-          yield { type: 'text-delta', index: opened.block.index, text: content }
-        }
-
-        if (Array.isArray(delta.tool_calls)) {
-          if (skipTools) continue
-          for (const call of delta.tool_calls) {
-            if (!call || typeof call !== 'object') continue
-            const wireIndex = Number(call.index ?? 0)
-            let block = toolBlocks.get(wireIndex)
-            if (!block) {
-              block = { index: nextIndex++, wireIndex, id: '', name: '', text: '', announced: false }
-              toolBlocks.set(wireIndex, block)
+          if (data.error) throw new Error(`codebuddy: ${data.error.message || 'unknown error'}`)
+  
+          if (data.usage) {
+            const promptTokens = readNumber(data.usage.prompt_tokens)
+            const cached = readNumber(data.usage.prompt_tokens_details?.cached_tokens ?? data.usage.prompt_cache_hit_tokens)
+            const reasoningTokens = readNumber(data.usage.completion_tokens_details?.reasoning_tokens)
+            yield {
+              type: 'usage',
+              usage: {
+                inputTokens: Math.max(0, promptTokens - cached),
+                outputTokens: readNumber(data.usage.completion_tokens),
+                totalTokens: readNumber(data.usage.total_tokens) || promptTokens + readNumber(data.usage.completion_tokens),
+                ...(cached > 0 ? { cacheReadTokens: cached } : {}),
+                ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+              },
             }
-            if (call.id) block.id = String(call.id)
-            const fn = call.function || {}
-            if (typeof fn.name === 'string' && fn.name.length > 0) block.name = fn.name
-            const fragment = typeof fn.arguments === 'string' ? fn.arguments : ''
-            block.text += fragment
-
-            // **参数完整前不下发**（关键）。
-            // 断流时宿主手里因此没有任何半截工具块，整轮重发是安全的；
-            // 若边生成边发，宿主会拿着被截断的坏 JSON 去执行。
-            if (!block.announced && block.name.length > 0 && isCompleteArgs(block.text)) {
-              const closing = closeProse()
-              if (closing) yield closing
-              block.announced = true
-              toolOrder.push(block)
-              yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
-              yield {
-                type: 'tool-call-delta',
-                index: block.index,
-                id: block.id || `call_${block.wireIndex}`,
-                name: block.name,
-                argumentsDelta: block.text,
+            lastUsage = data.usage
+          }
+  
+          const choice = Array.isArray(data.choices) ? data.choices[0] : undefined
+          if (choice && typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0) {
+            finishReason = choice.finish_reason
+          }
+          const delta = choice && choice.delta
+          if (!delta) continue
+  
+          const reasoning = delta.reasoning_content
+          if (typeof reasoning === 'string' && reasoning.length > 0) {
+            // 重试/续写轮不再重复下发思考块：宿主已经看过上一段的思考，
+            // 再来一遍会让界面出现重复的「思考中」。
+            if (!skipReasoning) {
+              const opened = openProse('reasoning')
+              for (const chunk of opened.flush) yield chunk
+              opened.block.text += reasoning
+              yield { type: 'reasoning-delta', index: opened.block.index, text: reasoning }
+            }
+          }
+  
+          const content = delta.content
+          if (typeof content === 'string' && content.length > 0) {
+            const opened = openProse('text')
+            for (const chunk of opened.flush) yield chunk
+            opened.block.text += content
+            answerText += content
+            yield { type: 'text-delta', index: opened.block.index, text: content }
+          }
+  
+          if (Array.isArray(delta.tool_calls)) {
+            if (skipTools) continue
+            for (const call of delta.tool_calls) {
+              if (!call || typeof call !== 'object') continue
+              const wireIndex = Number(call.index ?? 0)
+              let block = toolBlocks.get(wireIndex)
+              if (!block) {
+                block = { index: nextIndex++, wireIndex, id: '', name: '', text: '', announced: false }
+                toolBlocks.set(wireIndex, block)
+              }
+              if (call.id) block.id = String(call.id)
+              const fn = call.function || {}
+              if (typeof fn.name === 'string' && fn.name.length > 0) block.name = fn.name
+              const fragment = typeof fn.arguments === 'string' ? fn.arguments : ''
+              block.text += fragment
+  
+              // **参数完整前不下发**（关键）。
+              // 断流时宿主手里因此没有任何半截工具块，整轮重发是安全的；
+              // 若边生成边发，宿主会拿着被截断的坏 JSON 去执行。
+              if (!block.announced && block.name.length > 0 && isCompleteArgs(block.text)) {
+                const closing = closeProse()
+                if (closing) yield closing
+                block.announced = true
+                toolOrder.push(block)
+                yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
+                yield {
+                  type: 'tool-call-delta',
+                  index: block.index,
+                  id: block.id || `call_${block.wireIndex}`,
+                  name: block.name,
+                  argumentsDelta: block.text,
+                }
               }
             }
           }
         }
       }
+    } finally {
+      // 必须在离开流时取消并释放 reader：只在 [DONE]/出错时 break 而不清理，
+      // 未读完的响应体会一直占着 undici 的连接，长会话里攒多了后续请求会 fetch failed。
+      try { await reader.cancel() } catch { /* ignore */ }
+      try { reader.releaseLock() } catch { /* ignore */ }
     }
 
     // 流正常结束后，把仍在缓存里、参数已完整的工具块补发出去。

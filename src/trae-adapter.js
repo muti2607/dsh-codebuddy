@@ -795,6 +795,9 @@ export async function* consumeTraeSse(response, options, startIndex = 0) {
       if (result.done) break
     }
   } finally {
+    // 离开流时取消并释放 reader：只在 event:done / 出错时退出而不清理，
+    // 未读完的响应体会一直占着 undici 连接（长会话里会越积越多）。
+    try { await reader.cancel() } catch { /* ignore */ }
     try { reader.releaseLock() } catch { /* ignore */ }
   }
 

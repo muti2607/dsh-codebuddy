@@ -140,7 +140,7 @@ const check = (name, ok, detail) => { results.push({ name, ok: !!ok, detail }); 
   const wb = (r.body.accounts || []).find((a) => a.provider === 'workbuddy')
   // 这条测试用的是 .credentials.yaml 里的真凭据，token 会过期（实测已过期 → 上游 401）。
   // 凭据过期不是代码回归，跳过这两条并明确写出来，别让整套测试因为环境失败。
-  const buddyAuthDown = !!buddy && /401|Authorization Required/i.test(String(buddy.balanceError || '') + String(buddy.checkinError || ''))
+  const buddyAuthDown = !!buddy && /401|Authorization Required|超时|timeout|fetch failed|ECONN|ENOTFOUND|HTTP 5\d\d/i.test(String(buddy.balanceError || '') + String(buddy.checkinError || ''))
   if (buddyAuthDown) {
     log('SKIP buddy 余额/签到断言：.credentials.yaml 里的 buddy 凭据已失效（上游 401）')
   } else {
@@ -200,8 +200,8 @@ const check = (name, ok, detail) => { results.push({ name, ok: !!ok, detail }); 
   check('claim 有 results', Array.isArray(r.body.results) && r.body.results.length === 2)
   const buddy = (r.body.results || []).find((x) => x.provider === 'buddy')
   // 凭据过期时这里会是 failed + 401，同样是环境问题而不是回归
-  if (buddy && /401|Authorization Required/i.test(String(buddy.message || ''))) {
-    log('SKIP buddy 已领取断言：.credentials.yaml 里的 buddy 凭据已失效（上游 401）')
+  if (buddy && buddy.status !== 'already-claimed' && /401|Authorization Required|超时|timeout|fetch failed|ECONN|ENOTFOUND|HTTP 5\d\d/i.test(String(buddy.message || ''))) {
+    log('SKIP buddy 已领取断言：上游凭据失效/网络超时（' + String(buddy.message || '').slice(0, 80) + '）')
   } else {
     check('buddy 已领取 → already-claimed', buddy && buddy.status === 'already-claimed', buddy && buddy.status)
   }

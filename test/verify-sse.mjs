@@ -195,4 +195,35 @@ const d = (o) => `data: ${JSON.stringify(o)}`
   if (new Set(indices).size !== indices.length) fail("块 index 不得重复: " + indices.join(","))
 }
 
+// ---- 用例 7：读完 [DONE] 必须取消并释放 reader（防止连接泄漏）----
+//
+// 真事故：以前 [DONE] 后直接 break，reader 和 response body 都没释放，
+// 未读完的连接一直占着 undici 的 pool；长会话里攒多了后续请求会 fetch failed。
+{
+  const encoder = new TextEncoder()
+  let cancelled = false
+  let released = false
+  let reads = 0
+  const res = {
+    body: {
+      getReader() {
+        return {
+          async read() {
+            reads += 1
+            return { done: false, value: encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n') }
+          },
+          async cancel() { cancelled = true },
+          releaseLock() { released = true },
+        }
+      },
+    },
+  }
+  const out = []
+  for await (const c of consumeSse(res, {})) out.push(c)
+  if (!out.some((c) => c.type === 'text-delta' && c.text === 'hi')) fail('没读到正文')
+  if (reads !== 1) fail('读到 [DONE] 应只读一次，实际 ' + reads)
+  if (!cancelled) fail('离开流时必须调用 reader.cancel() 释放连接')
+  if (!released) fail('离开流时必须调用 reader.releaseLock()')
+}
+
 console.log(JSON.stringify({ ok: !process.exitCode }, null, 2))
