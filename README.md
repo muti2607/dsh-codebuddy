@@ -259,6 +259,42 @@ MIT
 
 ## 更新日志
 
+### 1.8.8
+
+**修「上游在回答中途断开连接（terminated），已自动重试 0 次」——断连一次都不重试。**
+
+现象：一轮请求发出去约 30 多秒后被掐断，直接失败并显示「已自动重试 0 次」。
+按设计这时应该自动重发（还没输出任何内容时最多重发 2 次）。
+
+根因在 `streamCall` 的重试判定：`interrupted = error.codebuddyInterrupted`，
+而这个标志**只在 `consumeSse` 的 `reader.read` 处设置**。断连可能发生在任何
+阶段（建连 `fetch`、读流、读错误体）——别处抛出的 `terminated` 没有这个标志，
+于是 A（断点续写）和 B（整轮重发）两条分支都进不去，直接落到 C 报错，
+重试次数还是 0。
+
+修法：
+
+```js
+// 已经过了 isConnectionDeath 检查，任何阶段的断连都该走重试
+const interrupted = !!error && (error.codebuddyInterrupted === true || isConnectionDeath(error))
+```
+
+顺带两处：
+
+- 报错文案按阶段区分：「还没开始回答时 / 回答中途 / 工具调用已下发后」，
+  并带上原始错误文本。以前没吐一个字也说「回答中途」，看着像生成到一半。
+- `verify-credits-route` 里 buddy 账号的断言改为「上游 401 时跳过并记一行」。
+  那条测试读的是 `.credentials.yaml` 里的真凭据，token 过期会让整套测试
+  因为环境失败；凭据过期不是代码回归。
+
+新增回归测试（verify-rotation 第 9 组）：让 `fetch` 连续两次抛 `terminated`，
+断言会整轮重发并成功。反向验证过：把 interrupted 改回旧逻辑，两条断言按名字
+报红，报错文案正是用户看到的那句「已自动重试 0 次」。
+
+> 这个断连形态在 12/2 就出现过一次（同一个模型 `deepseek-v4.1-flash`、
+> `maxTokens: 393216`），当时也是一次都没重试。不是 DSH 0.3 引入的，
+> 只是这次又撞上了。
+
 ### 1.8.7
 
 **显示每个模型的积分倍率。**

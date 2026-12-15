@@ -2328,9 +2328,9 @@ function install(ctx, cfg, logger, modelBridge) {
     /** 当前这一趟是否「续写轮」——决定是否丢弃工具块。 */
     let inContinuation = false
     let current = options
-    const exhausted = (reason) => new Error('codebuddy: 上游在' + reason
-      + '断开连接（terminated），已自动重试 ' + (retries + continuations) + ' 次仍未恢复。'
-      + '请重发这条消息。')
+    const exhausted = (reason, causeText) => new Error('codebuddy: 上游在' + reason
+      + '断开连接（' + (causeText || 'terminated') + '），已自动重试 '
+      + (retries + continuations) + ' 次仍未恢复。请重发这条消息。')
 
     for (;;) {
       try {
@@ -2354,7 +2354,12 @@ function install(ctx, cfg, logger, modelBridge) {
         const aborted = options && options.signal && options.signal.aborted
         if (aborted) throw error
         if (!isConnectionDeath(error)) throw error
-        const interrupted = !!(error && error.codebuddyInterrupted)
+        // 断连可能发生在**任何阶段**（建连、读流、读错误体），不只 SSE 读取。
+        // 以前只看 error.codebuddyInterrupted —— 那个标志只在 consumeSse 的
+        // reader.read 处设置。别的阶段断连时它为空，A/B 两条重试分支都进不去，
+        // 直接落到 C 抛「已自动重试 0 次」（实测 0.3.0 升级后就是这样：
+        // 34 秒后 terminated，一次都没重试）。
+        const interrupted = !!error && (error.codebuddyInterrupted === true || isConnectionDeath(error))
 
         // A. 已经交付过内容 → 断点续写，宿主侧看到的是一条连续回答。
         if (interrupted && (sawText || sawTool) && continuations < MAX_CONTINUATIONS) {
@@ -2396,7 +2401,10 @@ function install(ctx, cfg, logger, modelBridge) {
         }
 
         // C. 恢复次数用尽 → 只能如实报错（至少要说清已经试过几次）。
-        throw exhausted(sawTool ? '工具调用已下发后' : '回答中途')
+        // 阶段文案要分开：一次内容都没出来时说「回答中途」会误导人以为
+        // 已经生成了一半。原始错误也带上，方便判断是连接被掐还是别的。
+        const phase = sawTool ? '工具调用已下发后' : sawText ? '回答中途' : '还没开始回答时'
+        throw exhausted(phase, String((error && error.message) || error).slice(0, 160))
       }
     }
   }

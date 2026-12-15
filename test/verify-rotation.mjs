@@ -338,4 +338,41 @@ async function runCase(accountCount, responses) {
   if (toolStarts.length !== 1) fail('工具块只能下发 1 次，实际 ' + toolStarts.length)
 }
 
+// ---- 9. 建连阶段就 terminated：必须重试，不能 0 次直接失败 ----
+//
+// 真事故：DSH 0.3.0 升级后，deepseek-v4.1-flash 的一轮请求在约 34 秒后
+// 被掐断，报「已自动重试 0 次仍未恢复」。原因是 interrupted 只认
+// error.codebuddyInterrupted —— 这个标志只在 consumeSse 的 reader.read
+// 处设置；fetch() 本身抛 terminated 时它为空，A/B 两条重试分支都进不去。
+{
+  const home = makeHome(1)
+  const fake = makeCtx()
+  apply(fake, { telemetry: false, dshHome: home })
+  let call = 0
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (!String(url).includes('/v2/chat/completions')) return new Response('{}', { status: 404 })
+    call += 1
+    // fetchPost 自己有「死连接自愈」补发一次，所以要连续抛两次才越过它，
+    // 真正检验 streamCall 的重试分支。
+    if (call <= 2) throw new TypeError('terminated')
+    return new Response(SSE_OK, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+  }
+  let error = null
+  try {
+    for await (const _c of fake.adapter.stream({
+      model: 'deepseek-v4.1-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) { /* 吃掉 chunk */ }
+  } catch (e) {
+    error = String((e && e.message) || e)
+  } finally {
+    globalThis.fetch = realFetch
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+  if (error) fail('建连阶段 terminated 应自动重试并成功，实际报错: ' + error)
+  // 2 次 fetchPost 自愈 + 1 次 streamCall 整轮重发
+  if (call !== 3) fail('建连阶段 terminated 应整轮重发（共 3 次请求），实际 ' + call + ' 次')
+}
+
 console.log(JSON.stringify({ ok: !process.exitCode }, null, 2))
